@@ -1,0 +1,177 @@
+<#
+  One Teams card per reviewed family (roadmap v1, step 5).
+
+  Dot-source this file. Exported functions:
+    New-FamilyCard   builds the Teams message (Adaptive Card 1.4) from an Invoke-FamilyReview result
+    Send-FamilyCard  posts it (UTF-8 bytes) or, with -DryRunDir, writes the JSON and posts nothing
+
+  Windows PowerShell 5.1, StrictMode Latest compatible. Pure ASCII on purpose: Spanish text is
+  written with \uXXXX escapes and decoded by ConvertFrom-CardText.
+#>
+
+function ConvertFrom-CardText {
+    # Decodes \uXXXX escapes so the .ps1 stays ASCII ('revisi\u00f3n' -> revision with accent).
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+    return [regex]::Replace($Text, '\\u([0-9a-fA-F]{4})', { param($m) [string][char][Convert]::ToInt32($m.Groups[1].Value, 16) })
+}
+
+function Get-CardProp {
+    param($Object, [Parameter(Mandatory)][string]$Name)
+    if ($null -eq $Object) { return $null }
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($Name)) { return $Object[$Name] }
+        return $null
+    }
+    $p = $Object.PSObject.Properties[$Name]
+    if ($p) { return $p.Value }
+    return $null
+}
+
+function Limit-CardText {
+    param([AllowEmptyString()][AllowNull()][string]$Text, [int]$Max = 300)
+    if ($null -eq $Text) { return '' }
+    $t = ($Text -replace '\s+', ' ').Trim()
+    if ($t.Length -le $Max) { return $t }
+    return $t.Substring(0, $Max - 3).TrimEnd() + '...'
+}
+
+function New-FamilyCard {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Result,
+        [AllowEmptyString()][AllowNull()][string]$FamilyTitle,
+        [Parameter(Mandatory)][string]$Org,
+        [Parameter(Mandatory)][string]$AdoProject
+    )
+
+    $familyId = [int](Get-CardProp $Result 'FamilyId')
+    $status = [string](Get-CardProp $Result 'Status')
+    $verdict = [string](Get-CardProp $Result 'Verdict')
+    $folder = [string](Get-CardProp $Result 'FolderPath')
+    $err = [string](Get-CardProp $Result 'Error')
+    $oq = @(Get-CardProp $Result 'OpenQuestions' | Where-Object { $null -ne $_ })
+
+    $title = Limit-CardText $FamilyTitle 200
+    if (-not $title) { $title = ConvertFrom-CardText '(sin t\u00edtulo)' }
+
+    $isDryRun = ($status -eq 'dry-run')
+    $header = (ConvertFrom-CardText 'Revisi\u00f3n de familia') + " US #$familyId"
+    if ($isDryRun) { $header = (ConvertFrom-CardText '[SIMULACI\u00d3N] ') + $header }
+
+    switch ($status) {
+        'ok' {
+            switch ($verdict) {
+                'APPROVED' { $verdictText = 'APPROVED (aprobada por el validador)'; $color = 'Good' }
+                'REJECTED' { $verdictText = ConvertFrom-CardText 'REJECTED (rechazada tras la ronda de correcci\u00f3n; ver validation.md)'; $color = 'Attention' }
+                default    { $verdictText = 'Sin veredicto'; $color = 'Warning' }
+            }
+        }
+        'dry-run' {
+            $verdictText = ConvertFrom-CardText 'Simulaci\u00f3n (dry-run): no se ejecut\u00f3 la revisi\u00f3n'
+            $color = 'Accent'
+        }
+        default {
+            $summary = Limit-CardText $err 300
+            if (-not $summary) { $summary = 'error no informado' }
+            $verdictText = "Fallo: $summary"
+            $color = 'Attention'
+        }
+    }
+
+    $body = New-Object System.Collections.ArrayList
+    [void]$body.Add(@{ type = 'TextBlock'; id = "family-$familyId"; text = $header; weight = 'Bolder'; size = 'Medium'; wrap = $true })
+    [void]$body.Add(@{ type = 'TextBlock'; text = $title; wrap = $true; spacing = 'None' })
+    [void]$body.Add(@{ type = 'TextBlock'; text = "Veredicto: $verdictText"; color = $color; weight = 'Bolder'; wrap = $true })
+
+    $qLines = @()
+    foreach ($q in @($oq | Sort-Object { [int](Get-CardProp $_ 'ItemId') })) {
+        $n = [int](Get-CardProp $q 'Count')
+        $word = if ($n -eq 1) { 'pregunta abierta' } else { 'preguntas abiertas' }
+        $qLines += ('#{0}: {1} {2}' -f [int](Get-CardProp $q 'ItemId'), $n, $word)
+    }
+    if ($qLines.Count -gt 0) {
+        [void]$body.Add(@{ type = 'TextBlock'; text = (ConvertFrom-CardText 'Preguntas abiertas por \u00edtem:'); weight = 'Bolder'; wrap = $true })
+        [void]$body.Add(@{ type = 'TextBlock'; text = ($qLines -join "`n`n"); wrap = $true; spacing = 'Small' })
+    } elseif ($status -eq 'ok') {
+        [void]$body.Add(@{ type = 'TextBlock'; text = 'Preguntas abiertas: sin propuestas en la carpeta.'; wrap = $true })
+    }
+
+    if ($folder) {
+        [void]$body.Add(@{ type = 'TextBlock'; text = ConvertFrom-CardText 'Carpeta de revisi\u00f3n (local):'; weight = 'Bolder'; wrap = $true })
+        [void]$body.Add(@{ type = 'TextBlock'; text = $folder; fontType = 'Monospace'; wrap = $true; spacing = 'Small' })
+    }
+    [void]$body.Add(@{ type = 'TextBlock'; text = ConvertFrom-CardText 'Las propuestas son borradores para aprobaci\u00f3n de QA. No se modific\u00f3 nada en ADO.'; isSubtle = $true; size = 'Small'; wrap = $true })
+
+    $url = 'https://dev.azure.com/{0}/{1}/_workitems/edit/{2}' -f [uri]::EscapeDataString($Org), [uri]::EscapeDataString($AdoProject), $familyId
+
+    return @{
+        type        = 'message'
+        attachments = @(
+            @{
+                contentType = 'application/vnd.microsoft.card.adaptive'
+                content     = @{
+                    '$schema' = 'http://adaptivecards.io/schemas/adaptive-card.json'
+                    type      = 'AdaptiveCard'
+                    version   = '1.4'
+                    body      = @($body.ToArray())
+                    actions   = @(
+                        @{ type = 'Action.OpenUrl'; title = 'Abrir US en ADO'; url = $url }
+                    )
+                }
+            }
+        )
+    }
+}
+
+function Get-FamilyCardId {
+    # Family id carried by the card (first body element id "family-<id>"), or 0.
+    param([Parameter(Mandatory)][hashtable]$Card)
+    try {
+        foreach ($el in @($Card['attachments'][0]['content']['body'])) {
+            $id = Get-CardProp $el 'id'
+            if ($id -and ([string]$id) -match '^family-(\d+)$') { return [int]$Matches[1] }
+        }
+    } catch { }
+    return 0
+}
+
+function Send-FamilyCard {
+    [CmdletBinding()]
+    param(
+        [hashtable]$Card,
+        # Alternative to -Card: the already serialized card (retry of an undelivered card).
+        [string]$CardJson,
+        [AllowEmptyString()][AllowNull()][string]$WebhookUrl,
+        [string]$DryRunDir
+    )
+    if ($Card) {
+        $json = $Card | ConvertTo-Json -Depth 20
+        $cardId = Get-FamilyCardId -Card $Card
+    } elseif ($CardJson) {
+        $json = $CardJson
+        $m = [regex]::Match($CardJson, '"id"\s*:\s*"family-(\d+)"')
+        $cardId = if ($m.Success) { [int]$m.Groups[1].Value } else { 0 }
+    } else {
+        throw 'Send-FamilyCard: pass -Card or -CardJson'
+    }
+
+    if ($DryRunDir) {
+        if (-not (Test-Path -LiteralPath $DryRunDir)) { New-Item -ItemType Directory -Path $DryRunDir -Force | Out-Null }
+        $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssfffZ')
+        $name = 'card-family-{0}-{1}.json' -f $cardId, $stamp
+        $path = Join-Path $DryRunDir $name
+        [System.IO.File]::WriteAllText($path, $json, (New-Object System.Text.UTF8Encoding($false)))
+        return $path
+    }
+
+    if (-not $WebhookUrl) { throw 'Send-FamilyCard: WebhookUrl is empty and no -DryRunDir was given' }
+    # PS 5.1 encodes a [string] body with the system codepage; send UTF-8 bytes (gotcha 7).
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+    try {
+        Invoke-RestMethod -Method POST -Uri $WebhookUrl -Body $bytes -ContentType 'application/json; charset=utf-8' -ErrorAction Stop | Out-Null
+    } catch {
+        # Never echo the webhook URL (it is a secret).
+        throw "Send-FamilyCard: POST to the Teams webhook failed: $($_.Exception.Message)"
+    }
+    return $null
+}
