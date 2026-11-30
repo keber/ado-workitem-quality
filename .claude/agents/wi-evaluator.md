@@ -143,7 +143,15 @@ turn the open fact into a question: either a family-level finding `GAP` (severit
 distinct open fact, listing the findings it affects) or a note in the item finding asking the
 question. Never leave a `C?` without its question.
 
-(`C?` uses the column of its lower candidate class.)
+**Security exception.** When the higher candidate class is `C3` because of permissions or
+security (who may access, see, edit or export something) or because personal data may be exposed
+(names, phone numbers, IDs, emails or similar data about people), rate the severity with the
+HIGHER class instead, and write "clase de costo provisional: <lower>/C3, depende de <fact>;
+se aplica C3 por regla de seguridad" in the justification. The open fact still becomes a
+question. Reason: a false alarm costs the QA approver one dismissal; a permission or
+personal-data gap rated baja can pass unnoticed. Everything else in a `C?` keeps the lower class.
+
+(`C?` uses the column of its lower candidate class, or of `C3` under the security exception.)
 
 | | C1 | C2 | C3 |
 |---|---|---|---|
@@ -168,6 +176,10 @@ Calibration anchors (illustrative cases):
   (communication to other areas) -> alta.
 - US 2005 AC, recargo = días desde el vencimiento menos los días de gracia: calendar or business
   days undefined: I3, C2 (displayed calculation; no evidence it drives charges) -> media.
+- US 2006 "como supervisor, quiero ver la lista de técnicos con su celular" with no rule on who
+  may open the screen, and the dossier does not say whether access is restricted: I3, `C?`
+  (C1 if open to every user, C3 if it is a permission rule; it shows personal data) -> alta by
+  the security exception, plus a GAP question on who may access it.
 - Task 2002 report screen without a column list: I2, C1 -> baja.
 - Task 2002 one-sentence Description (D2): I3, scope is a read-only viewer (C1) -> baja. D2
   still produces a finding so the proposer writes criteria; only its severity changes.

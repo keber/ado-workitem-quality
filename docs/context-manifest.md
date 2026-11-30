@@ -99,7 +99,9 @@ Every dossier and every evaluation states one of:
 
 Without usable context, a cost class that depends on facts outside the dossier (who consumes a
 state or a piece of data) is recorded as `C?`, rated with the LOWER class, and turned into an
-open question. The evaluation header says that cost classes are provisional.
+open question. Exception: when the higher candidate is `C3` because of permissions, security or
+exposure of personal data, it is rated with `C3` (see `wi-evaluator`). The evaluation header says
+that cost classes are provisional.
 
 ## Generalization checklist
 
