@@ -31,7 +31,7 @@ real instances are gitignored, `projects/example/` is the public template).
 |---|---|
 | Polling with WIQL, not ADO Service Hooks | No public endpoint/infrastructure needed for the prototype. Webhooks are a future option. |
 | Runs locally (Windows Scheduled Task) for now | Prototype stage. Moving to a service (ADO pipeline or Azure Function) is required before emailing third parties on behalf of the team. |
-| Semantic evaluation through Claude Code headless (`claude -p`) | Reuses the user's existing Claude Code auth; allows real judgment, not only regex. |
+| Family review through Claude Code headless (`claude -p`) | Reuses the user's existing Claude Code auth; allows real judgment, not only regex. The monitor runs the whole family review procedure of `CLAUDE.md` headless from the repo root (so the `wi-*` subagents load), with a tool allowlist; see "Monitor (v1)". |
 | Rubric lives in a plain text file (`rubric/rubric.md`) | QA can audit and edit criteria without touching code. |
 | Rubric applied by detected content, not by declared work item type | In this team Tasks are often used as features (they carry "Como/Quiero/Para" and full scope). A Task that is really a feature gets a separate note, it does not block the evaluation. |
 | QA approves every proposal before it reaches the creator | Protects credibility (generated proposals can contain errors), softens the human impact of automated criticism, and turns QA corrections into rubric tuning signal. Transitional: removing the approval step is a later decision. |
@@ -55,11 +55,12 @@ dossier and every dossier and evaluation declares its context state.
 | 3. Evaluate | Deterministic checks first (template placeholder, empty AC, size), then rubric judgment | "Task with 12 acceptance criteria" is detectable by counting, no LLM needed |
 | 4. Propose | Justified rewrite, per family, consistent across items | Separately written proposals referenced each other with stale numbers |
 | 5. Validate | Independent judge: consistency, invented rules, references, clean AC | Without it, errors reach the approver unchecked |
-| 6. Deliver | QA approval, then email to creator + Teams | Notification channel still pending |
+| 6. Deliver | QA approval, then email to creator + Teams | The QA approver gets one Teams card per reviewed family (v1); delivery to the creator is still pending |
 
-## Detection gaps found in the legacy monitor (must be fixed in this project)
+## Detection gaps found in the legacy monitor (fixed by the v1 monitor)
 
-Observed with a bulk-loaded sprint:
+Observed with a bulk-loaded sprint. Gaps 1-3 are fixed by the v1 monitor (see "Monitor (v1)");
+the text below keeps the original diagnosis.
 
 1. **Exact AreaPath match.** The legacy WIQL uses `[System.AreaPath] = '<area>'`. Items created
    at the project root area (`contoso-platform`) with root iteration were silently excluded. Use `UNDER` and decide explicitly how to treat items sitting at the
@@ -72,6 +73,51 @@ Observed with a bulk-loaded sprint:
    content (title, description, acceptance criteria) changed.
 3. **Bulk loads.** Bulk-loaded items share the same CreatedDate to the millisecond (bulk
    import). One card per item would flood the channel; group by parent User Story.
+
+## Monitor (v1)
+
+Entry point `src/monitor/poll-and-evaluate.ps1 -Project <name>` (Scheduled Task
+`ADO-Quality-<name>`); logic in `src/monitor/lib/` (`detection.ps1`, `monitor-cycle.ps1`,
+`family-review.ps1`, `family-card.ps1`); tests in `tests/monitor/`.
+
+- **Detection.** WIQL `[System.AreaPath] UNDER '<area>'` on `System.ChangedDate` (day literal one
+  day wider than the cursor, exact cut in .NET with a 10-minute overlap). An item counts as
+  changed only when the SHA-256 of its normalized title + description + acceptance criteria
+  changes; acceptance criteria equal to the field's process default count as empty. Changed items
+  are grouped by family (parent User Story, type verified; else the item itself). Config
+  `includeProjectRootArea` (default false) also queries items sitting exactly at the project root
+  area: in the reference project most items of one sprint sat there.
+- **Quiet period.** A family is due when none of its items changed for `quietPeriodMinutes`
+  (default 30); a new content change restarts the wait.
+- **Run guards.** Lock `state/<name>/monitor.lock` (a live owner, checked by PID and start time,
+  makes the cycle exit); cap `maxFamiliesPerCycle` (default 3, oldest due first); a failed review
+  is recorded, carded once and leaves the queue until the family changes again. Before each
+  review an in-progress marker is saved; a cycle killed mid-review (Scheduled Task time limit) is
+  recovered by the next cycle as a failure ("interrupted"), the orphan `claude` tree is killed and
+  no re-review runs. The Scheduled Task time limit is `-ExecutionTimeLimitHours` (default 8) of
+  `register-scheduled-task.ps1`; it must cover `maxFamiliesPerCycle` x review timeout
+  (`reviewTimeoutMinutes`, default 120).
+- **Headless review.** `claude -p --output-format json --permission-mode dontAsk
+  --setting-sources project --strict-mcp-config` with an allowlist (subagents, read tools,
+  writes under `reviews/**`, `powershell -File`, `rg`) and denials (web tools, `curl`, `wget`,
+  `git`, `powershell -Command`). The child process does not inherit the PAT or the webhook
+  variables. Previous family files are archived to `_archive/<id>/run-<n>/` first. Log per run in
+  `state/<name>/logs/family-<id>-<UTC>.log`.
+- **Cards.** One card per reviewed family (verdict, open questions per item, local folder path)
+  or one failure card. A card whose POST fails is resent by later cycles (delivery only, never
+  the review), at most 3 attempts in total; then it stays flagged `cardError` in the state.
+- **State.** `state/<name>/monitor-state.json` (schema 1, written through a temp file): cursor,
+  per item hash, pending families, last run per family, pending cards, in-progress marker,
+  `baselineAt`. First run with only a legacy `cursor.json`: records baseline hashes, queues
+  nothing. An item unknown to the state and created before `baselineAt` is compared with its
+  content as of `baselineAt` (ADO `asOf`), so a non-content edit to an old item does not trigger
+  a review. Cycle log: `state/<name>/logs/cycle-<date>.log`.
+- **Dry run.** `-DryRun -StateDir <folder>` posts nothing (cards written to
+  `<StateDir>/dry-run-cards/`) and runs no review unless `-DryRunReview`; it refuses the live
+  state folder. `-ConfigRoot` reads `config.ps1` and `projects/<name>/config.json` from another
+  checkout without copying them. `-Now`, `-QuietPeriodMinutes`, `-MaxFamiliesPerCycle` and
+  `-IncludeProjectRootArea` override config. `-WorkItemId` reviews the given families now and
+  records only the outcome.
 
 ## Technical gotchas (all confirmed with evidence; do not reintroduce)
 
@@ -296,6 +342,54 @@ passes. QA reviews `feature-report.md`.
   `tests/fixtures/feature-1000`; a drift test regenerates and compares it) and a hand-written
   valid `analysis.json`; every invalid case is a mutation of it built in the test. Same command as
   above (`Invoke-Pester -Path tests/review`).
+
+## Known limitations (v1)
+
+Defects v1 ships with (roadmap step 7). They are not fixed in v1; the fixes, where planned, are in
+the roadmap under "After v1". Each entry says what the QA approver checks by hand.
+
+1. **Pending scope does not always reach Task criteria (proposer rule 9).** Rule 9 of
+   `wi-proposer` (a scope the User Story leaves open makes every dependent Task criterion pending)
+   is not applied reliably. Symptom: a family ends REJECTED in round 2 with a single remaining
+   finding, a Task scope line that states as decided something a criterion leaves pending on an
+   open question (or the reverse). A regression run and four families of one sprint failed
+   with this same one-line pattern.
+   Check by hand: for every open question, the scope lines ("Incluye", "Por definir") and the
+   acceptance criteria of the User Story and of every Task that depend on it must agree that it
+   is pending.
+2. **Cross-reference gate blind spots.** `src/review/check-xrefs.ps1` only sees references that
+   carry an item ID; a reference such as "en sus criterios 1 y 3" is not checked. Its "same
+   subject" warnings are heuristic and can be false positives.
+   Check by hand: cross-item references written without an item ID point to the right item and
+   criterion. Treat a "same subject" warning as a hint, not a defect.
+3. **Evaluator variability at the edges.** Core findings are stable across runs, but one or two
+   medium-severity findings appear in one run and not in another.
+   Check by hand: the absence of a medium finding is not proof that the issue is absent; read the
+   items for the usual medium issues even when `evaluation.md` does not list them.
+4. **`check-feature-analysis.ps1` exit code 1 is ambiguous.** A wrong parameter name fails in
+   PowerShell parameter binding and exits 1, the same code as "violations" (usage errors detected
+   by the script itself exit 2).
+   Check by hand: before treating exit 1 as violations, open `analysis-check.md`; if it is missing
+   or stale, the call itself was wrong.
+5. **The Feature-level check is manual.** The monitor reviews families only; it never runs
+   `cluster-feature.ps1`, `wi-feature-analyst` or `check-feature-analysis.ps1`.
+   Check by hand: run the Feature-level check yourself once the families of a Feature are reviewed.
+6. **Headless run restriction is a guardrail, not a sandbox.** The headless family review runs
+   with a Claude Code tool allowlist, but the allowlist does not enforce "ADO read only": the run
+   may write a `.ps1` under `reviews/` and execute it, and that script can reach the network and
+   load the ADO credentials of `config.ps1` (the reader's own scratch scripts work that way).
+   "No ADO writes, no Teams, no email" rests on the prompt and the agent instructions. The real
+   mitigation (After v1) is a read-only ADO identity for the monitor. The monitor also runs on one machine:
+   it reviews nothing while that machine is off or the configured user is not logged in as the
+   Scheduled Task requires.
+   Check by hand: nothing per review. Know that no card means "not reviewed", not "no changes",
+   when the machine was unavailable.
+7. **No automatic retry of a failed family run.** A failed run is logged and reported in its card;
+   the family runs again only when its content changes again.
+   A card that still fails after 3 delivery attempts reaches nobody; it is only flagged
+   (`cardError`) in the state file and logged in the cycle log.
+   Check by hand: read every failure card and rerun that family by hand if its review is needed;
+   after a Teams outage, look for `cardError` in `state/<name>/monitor-state.json`.
 
 ## Reference case
 
