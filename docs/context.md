@@ -114,7 +114,7 @@ Environment: Windows, Windows PowerShell 5.1 only (no `pwsh`), console codepage 
     error code in the `X-TFS-ServiceError` response header, and renewing the PAT does not help.
     `ado-base.ps1` surfaces that header with a hint; always read it before concluding anything
     about credentials. A PAT bound to such a policy makes unattended monitoring fragile (see
-    roadmap step 5).
+    roadmap, "After v1").
     Mitigation: `New-AdoHeaders` asks Git Credential Manager first
     (`credential.azreposCredentialType=oauth` gives an Entra ID token from the user's sign-in,
     sent as Bearer) and falls back to the PAT. GCM runs with `GCM_INTERACTIVE=never` and a
