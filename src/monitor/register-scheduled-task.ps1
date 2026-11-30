@@ -26,6 +26,10 @@
 param(
     [Parameter(Mandatory)][string]$Project,
     [int]$IntervalMinutes = 30,
+    # Task Scheduler kills the poller after this limit. It must cover one full cycle:
+    # maxFamiliesPerCycle (default 3) x review timeout (default 120 min) = 6 h, plus margin.
+    # A cycle killed mid-review is recovered by the next one (failure card, no re-review).
+    [int]$ExecutionTimeLimitHours = 8,
     [switch]$AllowAlongsideLegacy
 )
 
@@ -38,6 +42,7 @@ if ($Project -cnotmatch '^[a-z0-9-]+$') {
     throw "Invalid -Project '$Project'. Use only lowercase letters, digits and dashes (^[a-z0-9-]+$)."
 }
 $ProjectName = $Project
+if ($ExecutionTimeLimitHours -lt 1) { throw "-ExecutionTimeLimitHours must be >= 1." }
 
 # Repo root is two levels up from src/monitor.
 $RepoRoot   = (Resolve-Path "$PSScriptRoot/../..").Path
@@ -70,7 +75,7 @@ $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date) `
 
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
-    -ExecutionTimeLimit (New-TimeSpan -Hours 1) `
+    -ExecutionTimeLimit (New-TimeSpan -Hours $ExecutionTimeLimitHours) `
     -MultipleInstances IgnoreNew
 
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited

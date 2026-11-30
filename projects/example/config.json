@@ -1,5 +1,9 @@
 {
   "areaPath": "contoso-platform\\Team A",
   "workItemTypes": ["User Story", "Task"],
-  "initialLookbackDays": 7
+  "initialLookbackDays": 7,
+  "includeProjectRootArea": false,
+  "quietPeriodMinutes": 30,
+  "maxFamiliesPerCycle": 3,
+  "reviewTimeoutMinutes": 120
 }
