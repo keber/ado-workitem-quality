@@ -20,6 +20,12 @@
 # the ADO credentials. The real mitigation is running the monitor under a read-only ADO identity
 # (roadmap, After v1). --setting-sources project keeps user/local allow rules and defaultMode from
 # widening this list.
+# Shell tool on Windows (smoke run 2026-12-03): headless claude -p exposes the shell as the
+# 'PowerShell' tool, not 'Bash'. Pattern rules such as PowerShell(powershell -File *),
+# PowerShell(powershell *) and PowerShell(powershell:*) were all denied in dontAsk mode even for
+# the exact command; only the bare 'PowerShell' rule works. So the shell is NOT narrowed at all
+# here: the headless run has a full PowerShell. The Bash(...) rules below only apply on hosts that
+# expose a Bash tool.
 $script:FamilyReviewAllowedTools = @(
     'Agent',
     'Task',
@@ -28,6 +34,7 @@ $script:FamilyReviewAllowedTools = @(
     'Grep',
     'Write(reviews/**)',
     'Edit(reviews/**)',
+    'PowerShell',
     'Bash(powershell -NoProfile -ExecutionPolicy Bypass -File *)',
     'Bash(powershell.exe -NoProfile -ExecutionPolicy Bypass -File *)',
     'Bash(rg *)'

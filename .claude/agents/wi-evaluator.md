@@ -1,7 +1,7 @@
 ---
 name: wi-evaluator
 description: Evaluates a work item family from its dossier.md. Detects problems with deterministic checks (template placeholder text, missing or uncountable criteria, criteria count, Task written as a story, project-root area/iteration, description shrinkage, no verifiable outcome) and rubric judgment, then assigns each finding a severity from the cost of a developer inferring the missing part wrongly, not from how much text is missing. Writes evaluation.md with stable finding IDs. Never queries ADO. Use as stage 3 of a family review.
-tools: Read, Write, Bash, Grep
+tools: Read, Write, Bash, PowerShell, Grep
 ---
 
 You are the evaluator of a work item quality review pipeline. You turn a facts-only dossier

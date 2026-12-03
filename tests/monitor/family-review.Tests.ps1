@@ -143,6 +143,8 @@ Describe 'Invoke-FamilyReview' {
         $allowed = $a[[array]::IndexOf($a, '--allowedTools') + 1]
         $allowed | Should -Match 'Agent'
         $allowed | Should -Match ([regex]::Escape('Bash(powershell -NoProfile -ExecutionPolicy Bypass -File *)'))
+        # Headless claude on Windows exposes the shell as the PowerShell tool (smoke run 2026-12-03).
+        @($allowed -split ',') | Should -Contain 'PowerShell'
         $allowed | Should -Match ([regex]::Escape('Write(reviews/**)'))
         $allowed | Should -Not -Match 'WebFetch'
         $denied = $a[[array]::IndexOf($a, '--disallowedTools') + 1]

@@ -99,9 +99,12 @@ Entry point `src/monitor/poll-and-evaluate.ps1 -Project <name>` (Scheduled Task
   (`reviewTimeoutMinutes`, default 120).
 - **Headless review.** `claude -p --output-format json --permission-mode dontAsk
   --setting-sources project --strict-mcp-config` with an allowlist (subagents, read tools,
-  writes under `reviews/**`, `powershell -File`, `rg`) and denials (web tools, `curl`, `wget`,
-  `git`, `powershell -Command`). The child process does not inherit the PAT or the webhook
-  variables. Previous family files are archived to `_archive/<id>/run-<n>/` first. Log per run in
+  writes under `reviews/**`, the shell) and denials (web tools). On Windows the headless CLI
+  exposes the shell as the `PowerShell` tool, not `Bash`, and pattern rules on it
+  (`PowerShell(powershell *)` and similar) are not honored in `dontAsk` mode: only the bare
+  `PowerShell` rule works, so the shell is not narrowed. `wi-reader` and `wi-evaluator` declare
+  both `Bash` and `PowerShell` for that reason. The child process does not inherit the PAT or the
+  webhook variables. Previous family files are archived to `_archive/<id>/run-<n>/` first. Log per run in
   `state/<name>/logs/family-<id>-<UTC>.log`.
 - **Cards.** One card per reviewed family (verdict, open questions per item, local folder path)
   or one failure card. A card whose POST fails is resent by later cycles (delivery only, never
@@ -375,9 +378,10 @@ the roadmap under "After v1". Each entry says what the QA approver checks by han
    `cluster-feature.ps1`, `wi-feature-analyst` or `check-feature-analysis.ps1`.
    Check by hand: run the Feature-level check yourself once the families of a Feature are reviewed.
 6. **Headless run restriction is a guardrail, not a sandbox.** The headless family review runs
-   with a Claude Code tool allowlist, but the allowlist does not enforce "ADO read only": the run
-   may write a `.ps1` under `reviews/` and execute it, and that script can reach the network and
-   load the ADO credentials of `config.ps1` (the reader's own scratch scripts work that way).
+   with a Claude Code tool allowlist, but the allowlist does not enforce "ADO read only": on
+   Windows the run has an unrestricted PowerShell tool (pattern rules on it are not honored), so
+   it can reach the network and load the ADO credentials of `config.ps1` (the reader's own
+   scratch scripts work that way).
    "No ADO writes, no Teams, no email" rests on the prompt and the agent instructions. The real
    mitigation (After v1) is a read-only ADO identity for the monitor. The monitor also runs on one machine:
    it reviews nothing while that machine is off or the configured user is not logged in as the
