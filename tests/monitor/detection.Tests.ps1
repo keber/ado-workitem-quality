@@ -159,6 +159,118 @@ Describe 'state update, quiet period and cap' {
     }
 }
 
+Describe 'config key rootWorkItemIds' {
+    It 'is empty when the key is absent' {
+        @(Get-MonitorRootWorkItemIds -Config ('{ "areaPath": "x" }' | ConvertFrom-Json)).Count | Should -Be 0
+    }
+
+    It 'returns the configured IDs once each' {
+        @(Get-MonitorRootWorkItemIds -Config ('{ "rootWorkItemIds": [1001] }' | ConvertFrom-Json)) | Should -Be @(1001)
+        @(Get-MonitorRootWorkItemIds -Config ('{ "rootWorkItemIds": [1001, 2001, 1001] }' | ConvertFrom-Json)) | Should -Be @(1001, 2001)
+    }
+
+    It 'rejects a malformed value: <Json>' -ForEach @(
+        @{ Json = 'null' }, @{ Json = '[]' }, @{ Json = '1001' }, @{ Json = '"1001"' }, @{ Json = '["1001"]' }, @{ Json = '[1001, null]' },
+        @{ Json = '[0]' }, @{ Json = '[-5]' }, @{ Json = '[1001.5]' }, @{ Json = '[true]' }, @{ Json = '[99999999999]' }, @{ Json = '{}' }, @{ Json = '[[1001]]' }
+    ) {
+        { Get-MonitorRootWorkItemIds -Config ("{ `"rootWorkItemIds`": $Json }" | ConvertFrom-Json) } | Should -Throw '*rootWorkItemIds*'
+    }
+
+    It 'rejects more IDs than one read can verify' {
+        { Get-MonitorRootWorkItemIds -Config ([pscustomobject]@{ rootWorkItemIds = @(1..201) }) } | Should -Throw '*rootWorkItemIds*200*'
+    }
+}
+
+Describe 'scope by root work items' {
+    It 'builds a recursive parent-to-child link query' {
+        $q = Get-MonitorDescendantsQuery -RootIds @(1001, 2001)
+        $q | Should -Match 'FROM WorkItemLinks'
+        $q | Should -Match ([regex]::Escape('[Source].[System.Id] IN (1001, 2001)'))
+        $q | Should -Match ([regex]::Escape("[System.Links.LinkType] = 'System.LinkTypes.Hierarchy-Forward'"))
+        $q | Should -Match ([regex]::Escape('MODE (Recursive)'))
+    }
+
+    It 'keeps descendants at any depth and drops the rest' {
+        # 1001 Epic > 1010 Feature > 1100 User Story > 1101 Task. The root row has no source or rel.
+        $r = '{ "workItemRelations": [ { "rel": null, "source": null, "target": { "id": 1001 } },
+            { "rel": "System.LinkTypes.Hierarchy-Forward", "source": { "id": 1001 }, "target": { "id": 1010 } },
+            { "rel": "System.LinkTypes.Hierarchy-Forward", "source": { "id": 1010 }, "target": { "id": 1100 } },
+            { "source": { "id": 1100 }, "target": { "id": 1101 } } ] }' | ConvertFrom-Json
+        $scope = @(Get-MonitorLinkTargetIds -Response $r)
+        $scope | Should -Be @(1001, 1010, 1100, 1101)
+        @(Select-MonitorIdsInScope -Ids @(5000, 1101, 1100, 5001) -ScopeIds $scope) | Should -Be @(1101, 1100)
+        @(Select-MonitorIdsInScope -Ids @(5000) -ScopeIds $scope).Count | Should -Be 0
+        @(Select-MonitorIdsInScope -Ids @() -ScopeIds $scope).Count | Should -Be 0
+    }
+
+    It 'reads a response without relations as no descendants' -ForEach @(@{ Json = '{}' }, @{ Json = '{ "workItemRelations": null }' }, @{ Json = '{ "workItemRelations": [] }' }) {
+        @(Get-MonitorLinkTargetIds -Response ($Json | ConvertFrom-Json)).Count | Should -Be 0
+    }
+
+    It 'throws naming the roots that do not exist' {
+        $found = @([pscustomobject]@{ id = 1001 }, $null)   # errorPolicy omit gives null for a missing item
+        { Assert-MonitorRootsExist -RootIds @(1001) -RawItems $found } | Should -Not -Throw
+        { Assert-MonitorRootsExist -RootIds @(1001, 2001, 3001) -RawItems $found } | Should -Throw '*rootWorkItemIds*2001, 3001*'
+        { Assert-MonitorRootsExist -RootIds @(1001) -RawItems @() } | Should -Throw '*1001*'
+    }
+}
+
+Describe 'config key monthlyBudgetUsd' {
+    It 'is 0 (no limit) when the key is absent' {
+        Get-MonitorMonthlyBudget -Config ('{ "areaPath": "x" }' | ConvertFrom-Json) | Should -Be 0
+    }
+
+    It 'accepts positive numbers: <Json>' -ForEach @(@{ Json = '100'; Value = 100 }, @{ Json = '99.5'; Value = 99.5 }, @{ Json = '1e2'; Value = 100 }) {
+        Get-MonitorMonthlyBudget -Config ("{ `"monthlyBudgetUsd`": $Json }" | ConvertFrom-Json) | Should -Be $Value
+    }
+
+    It 'rejects a malformed value: <Json>' -ForEach @(
+        @{ Json = 'null' }, @{ Json = '""' }, @{ Json = '"100"' }, @{ Json = '0' }, @{ Json = '-1' }, @{ Json = 'true' }, @{ Json = '[100]' }, @{ Json = '[]' }, @{ Json = '{}' }, @{ Json = '1e300' }
+    ) {
+        { Get-MonitorMonthlyBudget -Config ("{ `"monthlyBudgetUsd`": $Json }" | ConvertFrom-Json) } | Should -Throw '*monthlyBudgetUsd*'
+    }
+}
+
+Describe 'monthly spend' {
+    It 'accumulates per UTC month: known cost as is, unknown cost as 15, not launched as 0' {
+        $s = New-MonitorState -Now $T0
+        Add-MonitorSpend -State $s -Result ([pscustomobject]@{ Launched = $true; CostUsd = 2.25 }) -At $T0
+        Add-MonitorSpend -State $s -Result ([pscustomobject]@{ Launched = $true; CostUsd = $null }) -At $T0
+        Add-MonitorSpend -State $s -Result ([pscustomobject]@{ Launched = $false; CostUsd = $null }) -At $T0
+        Add-MonitorSpend -State $s -Result ([pscustomobject]@{ Status = 'dry-run' }) -At $T0
+        Add-MonitorSpend -State $s -Result ([pscustomobject]@{ Launched = $true; CostUsd = 1 }) -At '2026-12-01T00:00:00Z'
+        $s.spend['2026-11'] | Should -Be 17.25
+        $s.spend['2026-12'] | Should -Be 1
+        (Get-MonitorBudgetStatus -State $s -Now $T0 -LimitUsd 17.25).Reached | Should -BeTrue
+        (Get-MonitorBudgetStatus -State $s -Now $T0 -LimitUsd 17.26).Reached | Should -BeFalse
+        (Get-MonitorBudgetStatus -State $s -Now $T0 -LimitUsd 0).Reached | Should -BeFalse
+    }
+
+    It 'loads a state written before the spend existed' {
+        $p = Join-Path $TestDrive 'no-spend.json'
+        [System.IO.File]::WriteAllText($p, '{"schemaVersion":1,"createdAt":"2026-11-20T10:00:00.000Z","cursor":{"lastChangedDate":null},"items":{},"pending":{},"lastRuns":{}}')
+        $s = Read-MonitorState $p
+        (Get-MonitorBudgetStatus -State $s -Now $T0 -LimitUsd 10).SpentUsd | Should -Be 0
+        Add-MonitorSpend -State $s -Result ([pscustomobject]@{ Launched = $true; CostUsd = 3 }) -At $T0
+        $s.spend['2026-11'] | Should -Be 3
+        $s.schemaVersion | Should -Be 1
+    }
+
+    It 'formats and stores amounts with a decimal point whatever the machine locale' {
+        $old = [System.Threading.Thread]::CurrentThread.CurrentCulture
+        try {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = 'es-CL'
+            Format-MonitorUsd 1234.5 | Should -BeExactly '1234.50'
+            $s = New-MonitorState -Now $T0
+            Add-MonitorSpend -State $s -Result ([pscustomobject]@{ Launched = $true; CostUsd = 7.125 }) -At $T0
+            $p = Join-Path $TestDrive 'culture.json'
+            Save-MonitorState -State $s -Path $p
+            [System.IO.File]::ReadAllText($p) | Should -Match '"2026-11":\s*7\.125'
+            (Read-MonitorState $p).spend['2026-11'] | Should -Be 7.125
+        } finally { [System.Threading.Thread]::CurrentThread.CurrentCulture = $old }
+    }
+}
+
 Describe 'run lock' {
     It 'is exclusive while the owner is alive and released by its owner' {
         $p = Join-Path $TestDrive 'lock1\monitor.lock'

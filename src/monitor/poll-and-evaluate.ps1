@@ -24,7 +24,8 @@
 .PARAMETER DryRun
   Posts nothing: cards are written as JSON to <StateDir>/dry-run-cards/. The headless review is
   NOT run (a result with Status 'dry-run' is used) unless -DryRunReview is also passed.
-  TEAMS_WEBHOOK_URL is not required and is removed from this process environment.
+  The webhook variable is not required, and every TEAMS_WEBHOOK_URL* variable is removed from this
+  process environment.
   Requires -StateDir, and refuses the default state folder (protects the live cursor).
 
 .PARAMETER StateDir
@@ -51,6 +52,9 @@
   config.ps1, the ADO library loader and the ADO queries run in the SAME PowerShell invocation
   (docs/context.md, gotcha 1); every library call gets -Org/-Project/-ApiV/-Headers explicitly.
   Only read operations against ADO (WIQL, work items batch, work item type fields).
+  Optional config keys without a parameter: rootWorkItemIds (only descendants of those items),
+  monthlyBudgetUsd (spending limit per UTC month) and teamsWebhookEnvVar (name of the variable
+  with the Teams webhook of the project). See docs/context.md, "Monitor (v1)".
   WARNING: without -DryRun this posts real cards to a live Teams channel and runs headless
   reviews. If another monitor already covers the same scope, do not run it in polling mode.
 #>
@@ -151,6 +155,7 @@ try {
     . (Join-Path $RepoRoot 'src/lib/ado-powershell/load.ps1')
     . (Join-Path $PSScriptRoot 'lib/detection.ps1')
     . (Join-Path $PSScriptRoot 'lib/monitor-cycle.ps1')
+    . (Join-Path $PSScriptRoot 'lib/teams-webhook.ps1')
     foreach ($lib in 'lib/family-review.ps1', 'lib/family-card.ps1') {
         $libPath = Join-Path $PSScriptRoot $lib
         if (Test-Path -LiteralPath $libPath) {
@@ -165,17 +170,17 @@ try {
     if (-not $AdoSession) {
         throw "ADO session could not be initialised. Check ADO_ORG/ADO_PROJECT/ADO_PAT in config.ps1."
     }
-    if ($DryRun) {
-        # Defense in depth: nothing in a dry run (nor a child claude process) can reach the webhook.
-        Remove-Item Env:\TEAMS_WEBHOOK_URL -ErrorAction SilentlyContinue
-        $WebhookUrl = 'dry-run-no-post'
-    } else {
-        if (-not $env:TEAMS_WEBHOOK_URL) { throw "TEAMS_WEBHOOK_URL is not set. Define it in config.ps1 (never hardcode it)." }
-        $WebhookUrl = $env:TEAMS_WEBHOOK_URL
-    }
-
     # -Encoding UTF8: PS 5.1 reads BOM-less files as Windows-1252 (gotcha 8).
     $Config = Get-Content -Raw -Encoding UTF8 $ConfigPath | ConvertFrom-Json
+
+    $WebhookVar = Get-MonitorWebhookVarName -Config $Config
+    if ($DryRun) {
+        # Defense in depth: nothing in a dry run (nor a child claude process) can reach the webhook.
+        Remove-MonitorWebhookVars
+        $WebhookUrl = 'dry-run-no-post'
+    } else {
+        $WebhookUrl = Resolve-MonitorWebhookUrl -VarName $WebhookVar
+    }
 
     function Get-ConfigValue([string]$Name, $Default) {
         $p = $Config.PSObject.Properties[$Name]
@@ -192,6 +197,8 @@ try {
     $MaxFam = if ($null -ne $MaxFamiliesPerCycle) { [int]$MaxFamiliesPerCycle } else { [int](Get-ConfigValue 'maxFamiliesPerCycle' 3) }
     $ReviewTimeout = [int](Get-ConfigValue 'reviewTimeoutMinutes' 0)
     $IncludeRoot = [bool]$IncludeProjectRootArea -or ([string](Get-ConfigValue 'includeProjectRootArea' 'false') -eq 'True')
+    [int[]]$RootIds = @(Get-MonitorRootWorkItemIds -Config $Config)
+    $BudgetUsd = Get-MonitorMonthlyBudget -Config $Config
     if ($Quiet -lt 0) { throw "quietPeriodMinutes debe ser >= 0." }
     if ($MaxFam -lt 1) { throw "maxFamiliesPerCycle debe ser >= 1." }
 
@@ -211,11 +218,28 @@ try {
         return $all.ToArray()
     }
 
+    function Get-MonitorScopeIds {
+        # IDs under the configured roots. Runs every cycle, so a wrong root aborts even a quiet one.
+        $body = @{ ids = $RootIds; errorPolicy = 'omit'; fields = @('System.Id') } | ConvertTo-Json -Depth 5
+        $r = Invoke-AdoRequest -Method POST -Uri "$(Get-AdoBaseUrl $AdoSession.Org)/_apis/wit/workitemsbatch?api-version=$($AdoSession.ApiV)" -Body $body -ContentType 'application/json' -Headers $AdoSession.Headers
+        Assert-MonitorRootsExist -RootIds $RootIds -RawItems @($r.value)
+        # No $top: a truncated scope would silently drop changes.
+        $body = @{ query = (Get-MonitorDescendantsQuery -RootIds $RootIds) } | ConvertTo-Json
+        $r = Invoke-AdoRequest -Method POST -Uri "$(Get-AdoBaseUrl $AdoSession.Org)/$($AdoSession.Project)/_apis/wit/wiql?api-version=$($AdoSession.ApiV)" -Body $body -ContentType 'application/json' -Headers $AdoSession.Headers
+        $ids = @(Get-MonitorLinkTargetIds -Response $r | Select-Object -Unique)
+        $below = @($ids | Where-Object { $RootIds -notcontains $_ }).Count
+        Write-Host "(info) Alcance limitado a [$($RootIds -join ',')]: $below descendiente(s)." -ForegroundColor Cyan
+        if ($below -eq 0) { Write-Warning "Los rootWorkItemIds configurados no tienen descendientes: no se va a detectar ningun cambio." }
+        return $ids
+    }
+
     $AcDefaults = @{}
     $StateCategories = @{}
     $AdoDeps = @{
         QueryChanged = {
             param([datetime]$SinceUtc)
+            # Test $RootIds, never $scopeIds: an empty scope must filter everything out, not nothing.
+            $scopeIds = @(if ($RootIds.Count -gt 0) { Get-MonitorScopeIds })
             # WIQL date literals only accept day granularity (gotcha 2): filter by date one day wider
             # than needed (timezone of the literal) and the cycle applies the exact cut in .NET.
             $day = $SinceUtc.AddDays(-1).ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture)
@@ -235,13 +259,16 @@ AND [System.WorkItemType] IN ($typesClause)
 AND [System.ChangedDate] >= '$day'
 ORDER BY [System.ChangedDate] ASC
 "@
-            $WiqlTop = 2000
+            # With roots the cursor only advances on changes under them, so the window can span many
+            # unrelated changes: use the WIQL maximum (only IDs travel, they are filtered below).
+            $WiqlTop = if ($RootIds.Count -gt 0) { 19999 } else { 2000 }
             $uri = "$(Get-AdoBaseUrl $AdoSession.Org)/$($AdoSession.Project)/_apis/wit/wiql?`$top=$WiqlTop&api-version=$($AdoSession.ApiV)"
             $r = Invoke-AdoRequest -Method POST -Uri $uri -Body (@{ query = $query } | ConvertTo-Json) -ContentType 'application/json' -Headers $AdoSession.Headers
             $wiqlIds = @(if ($r.PSObject.Properties['workItems'] -and $r.workItems) { $r.workItems | ForEach-Object { [int]$_.id } })
             if ($wiqlIds.Count -ge $WiqlTop) {
                 Write-Warning "La consulta WIQL devolvio exactamente el tope ($WiqlTop) -- puede haber items adicionales truncados silenciosamente. Considera correr el poller con mas frecuencia o subir `$WiqlTop."
             }
+            if ($RootIds.Count -gt 0) { $wiqlIds = @(Select-MonitorIdsInScope -Ids $wiqlIds -ScopeIds $scopeIds) }
             if ($wiqlIds.Count -eq 0) { return @() }
             return Get-MonitorItemsBatched $wiqlIds
         }
@@ -321,14 +348,19 @@ ORDER BY [System.ChangedDate] ASC
     if ($DryRun) { $CardOpts.DryRunDir = Join-Path $EffectiveStateDir 'dry-run-cards' }
 
     $mode = if ($DryRun) { 'DRY RUN (sin Teams)' } else { 'normal' }
-    Write-Host "(info) Monitor '$ProjectName' modo $mode; estado en $EffectiveStateDir; quiet=$Quiet min; tope=$MaxFam familias/ciclo; raiz del proyecto incluida=$IncludeRoot" -ForegroundColor Cyan
+    Write-Host "(info) Monitor '$ProjectName' modo $mode; estado en $EffectiveStateDir; quiet=$Quiet min; tope=$MaxFam familias/ciclo; raiz del proyecto incluida=$IncludeRoot$(if ($BudgetUsd -gt 0) { "; presupuesto mensual=USD $(Format-MonitorUsd $BudgetUsd)" })" -ForegroundColor Cyan
 
     $summary = Invoke-MonitorRun -StateDir $EffectiveStateDir -Now $NowUtc -QuietMinutes $Quiet -MaxFamilies $MaxFam `
-        -LookbackDays $Lookback -Ado $AdoDeps -Review $ReviewOpts -Card $CardOpts -ExplicitIds $Ids
+        -LookbackDays $Lookback -Ado $AdoDeps -Review $ReviewOpts -Card $CardOpts -ExplicitIds $Ids -MonthlyBudgetUsd $BudgetUsd
 
-    Write-Host ("(summary) skipped={0} baseline={1} detected=[{2}] families=[{3}] reviewed=[{4}] deferred={5} pending=[{6}] closed=[{7}]" -f `
+    $budgetText = ''
+    if ($BudgetUsd -gt 0 -and $summary.Budget) {
+        $budgetText = ' budget={0}/{1} month={2} waiting={3}' -f (Format-MonitorUsd $summary.Budget.SpentUsd), (Format-MonitorUsd $BudgetUsd), $summary.Budget.Month, $summary.Budget.Waiting
+    }
+
+    Write-Host (("(summary) skipped={0} baseline={1} detected=[{2}] families=[{3}] reviewed=[{4}] deferred={5} pending=[{6}] closed=[{7}]" -f `
             $summary.Skipped, $summary.Baseline, ($summary.Detected -join ','), ($summary.Families -join ','),
-        ($summary.Reviewed -join ','), $summary.Deferred, ($summary.Pending -join ','), ($summary.Closed -join ','))
+        ($summary.Reviewed -join ','), $summary.Deferred, ($summary.Pending -join ','), ($summary.Closed -join ',')) + $budgetText)
 } catch {
     $cycleError = "(error) $(Get-CycleStamp) Ciclo abortado: $($_.Exception.Message)"
     Write-Host $cycleError -ForegroundColor Red

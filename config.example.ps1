@@ -17,3 +17,8 @@ $env:ADO_PAT     = '<your-personal-access-token>'
 
 # Power Automate "Workflows" webhook that posts to the Teams channel (monitor only).
 $env:TEAMS_WEBHOOK_URL = '<your-teams-workflow-webhook-url>'
+
+# Optional: a separate channel for one project. Set "teamsWebhookEnvVar": "TEAMS_WEBHOOK_URL_CONTOSO"
+# in projects/<name>/config.json (the variable NAME, never the URL). Allowed names:
+# TEAMS_WEBHOOK_URL_ followed by uppercase letters, digits or underscores.
+# $env:TEAMS_WEBHOOK_URL_CONTOSO = '<webhook-url-of-the-contoso-channel>'

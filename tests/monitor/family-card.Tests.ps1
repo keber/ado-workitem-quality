@@ -87,6 +87,34 @@ Describe 'New-FamilyCard' {
     }
 }
 
+Describe 'New-BudgetCard' {
+    It 'states project, spent, limit, waiting families and how reviews resume, with decimal points' {
+        $old = [System.Threading.Thread]::CurrentThread.CurrentCulture
+        try {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = 'es-CL'
+            $card = New-BudgetCard -ProjectName 'demo' -Month '2026-12' -SpentUsd 1101.25 -LimitUsd 1100 -Waiting 4
+        } finally { [System.Threading.Thread]::CurrentThread.CurrentCulture = $old }
+        $card.type | Should -Be 'message'
+        $card.attachments[0].contentType | Should -Be 'application/vnd.microsoft.card.adaptive'
+        $card.attachments[0].content.version | Should -Be '1.4'
+        $text = Get-BodyText $card
+        $text | Should -Match 'demo'
+        $text | Should -Match '2026-12'
+        $text | Should -Match ([regex]::Escape('USD 1101.25'))
+        $text | Should -Match ([regex]::Escape('USD 1100.00'))
+        $text | Should -Match 'Familias en espera: 4'
+        $text | Should -Match ([regex]::Escape((U 'pr\u00f3ximo mes')))
+        $text | Should -Match 'monthlyBudgetUsd'
+        $text | Should -Not -Match ([regex]::Escape('\u00'))
+    }
+
+    It 'can be written by Send-FamilyCard in a dry run' {
+        $card = New-BudgetCard -ProjectName 'demo' -Month '2026-12' -SpentUsd 10 -LimitUsd 10 -Waiting 1
+        $path = Send-FamilyCard -Card $card -DryRunDir (Join-Path $TestDrive 'dry-budget')
+        ([System.IO.File]::ReadAllText($path) | ConvertFrom-Json).type | Should -Be 'message'
+    }
+}
+
 Describe 'Send-FamilyCard' {
     BeforeEach {
         Mock Invoke-RestMethod { }
@@ -123,6 +151,14 @@ Describe 'Send-FamilyCard' {
         try { Send-FamilyCard -Card $card -WebhookUrl 'https://secret.invalid/hook-token' } catch { $err = $_.Exception.Message }
         $err | Should -Match 'POST to the Teams webhook failed'
         $err | Should -Not -Match 'hook-token'
+    }
+
+    It 'removes the webhook URL from an error that quotes it' {
+        Mock Invoke-RestMethod { throw "Invalid URI: $Uri" }
+        $err = $null
+        try { Send-FamilyCard -CardJson '{}' -WebhookUrl 'https://secret.invalid/hook-token' } catch { $err = $_.Exception.Message }
+        $err | Should -Match 'Invalid URI'
+        $err | Should -Not -Match 'secret|hook-token'
     }
 
     It 'resends an already serialized card with -CardJson unchanged (retry path)' {

@@ -20,12 +20,13 @@ BeforeAll {
         return $root
     }
 
-    function Set-Fake([string]$Mode, [string]$Root) {
+    function Set-Fake([string]$Mode, [string]$Root, [string]$Cost = '') {
         $env:FAKE_CLAUDE_MODE = $Mode
         $env:FAKE_CLAUDE_RECORD = Join-Path $Root 'fake-record.json'
         $env:FAKE_CLAUDE_FIXTURE = $script:FamilyFixture
         $env:FAKE_CLAUDE_PROJECT = 'demo'
         $env:FAKE_CLAUDE_FAMILY = '9001'
+        $env:FAKE_CLAUDE_COST = $Cost
     }
 
     function Read-Record([string]$Root) {
@@ -54,7 +55,7 @@ BeforeAll {
 }
 
 AfterAll {
-    foreach ($n in 'MODE', 'RECORD', 'FIXTURE', 'PROJECT', 'FAMILY') {
+    foreach ($n in 'MODE', 'RECORD', 'FIXTURE', 'PROJECT', 'FAMILY', 'COST') {
         Remove-Item -Path ("Env:FAKE_CLAUDE_$n") -ErrorAction SilentlyContinue
     }
 }
@@ -221,11 +222,13 @@ Describe 'Invoke-FamilyReview' {
         $root = New-TestRepo
         Set-Fake 'success' $root
         $saved = @{}
-        foreach ($n in 'ADO_PAT', 'AZURE_DEVOPS_EXT_PAT', 'TEAMS_WEBHOOK_URL', 'ADO_ORG') { $saved[$n] = [Environment]::GetEnvironmentVariable($n, 'Process') }
+        foreach ($n in 'ADO_PAT', 'AZURE_DEVOPS_EXT_PAT', 'TEAMS_WEBHOOK_URL', 'TEAMS_WEBHOOK_URL_CONTOSO', 'teams_webhook_url_low', 'ADO_ORG') { $saved[$n] = [Environment]::GetEnvironmentVariable($n, 'Process') }
         try {
             $env:ADO_PAT = 'fake-pat-value'
             $env:AZURE_DEVOPS_EXT_PAT = 'fake-ext-pat'
             $env:TEAMS_WEBHOOK_URL = 'https://example.invalid/hook'
+            $env:TEAMS_WEBHOOK_URL_CONTOSO = 'https://example.invalid/contoso'
+            $env:teams_webhook_url_low = 'https://example.invalid/low'
             $env:ADO_ORG = 'fake-org'
             foreach ($exe in $script:FakePs1, $script:FakeCmd) {
                 $r = Invoke-FamilyReview -RepoRoot $root -Project 'demo' -FamilyId 9001 -ClaudeExe $exe -LogDir (Join-Path $root 'logs')
@@ -234,13 +237,14 @@ Describe 'Invoke-FamilyReview' {
                 $names = @($rec.envNames)
                 $names | Should -Not -Contain 'ADO_PAT'
                 $names | Should -Not -Contain 'AZURE_DEVOPS_EXT_PAT'
-                $names | Should -Not -Contain 'TEAMS_WEBHOOK_URL'
+                @($names -like 'TEAMS_WEBHOOK_URL*').Count | Should -Be 0
                 $names | Should -Contain 'ADO_ORG'
                 $a = @($rec.args)
                 $a[[array]::IndexOf($a, '--setting-sources') + 1] | Should -Be 'project'
             }
             # The poller's own environment is untouched.
             $env:ADO_PAT | Should -Be 'fake-pat-value'
+            $env:TEAMS_WEBHOOK_URL_CONTOSO | Should -Be 'https://example.invalid/contoso'
         } finally {
             foreach ($n in $saved.Keys) { [Environment]::SetEnvironmentVariable($n, $saved[$n], 'Process') }
         }
@@ -362,5 +366,39 @@ Describe 'Invoke-FamilyReview' {
         # The file was written before the launch attempt, then removed.
         (Get-Content -LiteralPath $r.LogPath -Raw) | Should -Match ('settingsPath=' + [regex]::Escape($settingsDir))
         (Get-SettingsFileCount $settingsDir) | Should -Be 0
+    }
+
+    It 'reports the cost of a run in mode <Mode> with cost <Cost>' -ForEach @(
+        @{ Mode = 'success'; Cost = '4.0625'; Expected = 4.0625; Status = 'ok' },
+        @{ Mode = 'fail'; Cost = '1.5'; Expected = 1.5; Status = 'failed' },
+        @{ Mode = 'novalidation'; Cost = '0'; Expected = 0; Status = 'failed' }
+    ) {
+        $root = New-TestRepo
+        Set-Fake $Mode $root $Cost
+        $r = Invoke-FamilyReview -RepoRoot $root -Project 'demo' -FamilyId 9001 -ClaudeExe $script:FakePs1 -LogDir (Join-Path $root 'logs')
+        $r.Status | Should -Be $Status
+        $r.Launched | Should -BeTrue
+        $r.CostUsd | Should -Not -BeNullOrEmpty
+        $r.CostUsd | Should -Be $Expected
+    }
+
+    It 'reports a launched run with unknown cost when the output has no usable cost: <Cost>' -ForEach @(@{ Cost = '' }, @{ Cost = 'null' }, @{ Cost = '"4"' }, @{ Cost = '-1' }) {
+        $root = New-TestRepo
+        Set-Fake 'success' $root $Cost
+        $r = Invoke-FamilyReview -RepoRoot $root -Project 'demo' -FamilyId 9001 -ClaudeExe $script:FakePs1 -LogDir (Join-Path $root 'logs')
+        $r.Launched | Should -BeTrue
+        ($null -eq $r.CostUsd) | Should -BeTrue
+    }
+
+    It 'reports a timeout as launched with unknown cost, and a failed launch as not launched' {
+        $root = New-TestRepo
+        Set-Fake 'sleep' $root
+        $r = Invoke-FamilyReview -RepoRoot $root -Project 'demo' -FamilyId 9001 -ClaudeExe $script:FakePs1 -TimeoutSeconds 3 -LogDir (Join-Path $root 'logs')
+        $r.Error | Should -Match 'Timeout'
+        $r.Launched | Should -BeTrue
+        ($null -eq $r.CostUsd) | Should -BeTrue
+        $r2 = Invoke-FamilyReview -RepoRoot $root -Project 'demo' -FamilyId 9001 -ClaudeExe 'no-such-claude-xyz' -LogDir (Join-Path $root 'logs')
+        $r2.Launched | Should -BeFalse
+        ($null -eq $r2.CostUsd) | Should -BeTrue
     }
 }

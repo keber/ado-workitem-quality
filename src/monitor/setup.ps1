@@ -2,7 +2,7 @@
 .SYNOPSIS
   Interactive setup for the ADO work item quality monitor. Run this once per project
   (one projects/<name>/config.json per monitored ADO project/area). Safe to re-run -- it only
-  overwrites the settings you re-enter.
+  overwrites the settings you re-enter; any other key of an existing config.json is preserved.
 
 .USAGE
   powershell -NoProfile -ExecutionPolicy Bypass -File src/monitor/setup.ps1 -Project <name>
@@ -65,7 +65,14 @@ Write-Host "(ok) Credenciales ADO encontradas en config.ps1 (Org: $env:ADO_ORG, 
 
 Write-Host ""
 Write-Host "--- Alcance a monitorear ---" -ForegroundColor Cyan
+. (Join-Path $PSScriptRoot 'lib/setup-config.ps1')
+. (Join-Path $PSScriptRoot 'lib/teams-webhook.ps1')
+# Read before asking: an unreadable config.json stops here instead of being overwritten.
+$existing = if (Test-Path -LiteralPath $ConfigJsonPath) { Get-Content -LiteralPath $ConfigJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json } else { $null }
+$webhookVar = Get-MonitorWebhookVarName -Config $existing
 $defaultAreaPath = "$env:ADO_PROJECT"
+# The preserved adoProject may differ from config.ps1: keep the area that goes with it.
+if ($existing -and $existing.PSObject.Properties['areaPath'] -and $existing.areaPath) { $defaultAreaPath = [string]$existing.areaPath }
 $areaPath = Read-Host "Area path a monitorear (ej. $env:ADO_PROJECT\NombreDelEquipo) [$defaultAreaPath]"
 if (-not $areaPath) { $areaPath = $defaultAreaPath }
 
@@ -81,7 +88,7 @@ $configObj = [ordered]@{
     initialLookbackDays = $lookbackDays
 }
 New-Item -ItemType Directory -Path $ProjectDir -Force | Out-Null
-$configObj | ConvertTo-Json | Set-Content -Path $ConfigJsonPath -Encoding utf8
+ConvertTo-MonitorConfigJson (Merge-MonitorConfig -Existing $existing -Answers $configObj) | Set-Content -Path $ConfigJsonPath -Encoding utf8
 Write-Host "(ok) projects/$ProjectName/config.json escrito" -ForegroundColor Green
 
 #endregion
@@ -90,18 +97,18 @@ Write-Host "(ok) projects/$ProjectName/config.json escrito" -ForegroundColor Gre
 
 Write-Host ""
 Write-Host "--- Notificacion a Teams ---" -ForegroundColor Cyan
-if ($env:TEAMS_WEBHOOK_URL) {
-    Write-Host "(ok) TEAMS_WEBHOOK_URL ya esta definido en config.ps1 -- se mantiene el actual." -ForegroundColor Green
+if (-not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($webhookVar, 'Process'))) {
+    Write-Host "(ok) $webhookVar ya esta definido en config.ps1 -- se mantiene el actual." -ForegroundColor Green
 } else {
     Write-Host "Necesitas un webhook de Power Automate ('Workflows' en Teams, plantilla 'Post to a"
     Write-Host "channel when a webhook request is received'). Si todavia no lo creaste, pausa aca,"
     Write-Host "crealo en Teams y vuelve a correr este script cuando tengas la URL."
     $webhook = Read-Host "URL del webhook de Teams (dejar vacio para saltar por ahora)"
     if ($webhook) {
-        Add-Content -Path $ConfigPsPath -Value "`n`$env:TEAMS_WEBHOOK_URL = '$webhook'   # nunca lo subas a git"
-        Write-Host "(ok) TEAMS_WEBHOOK_URL agregado a config.ps1" -ForegroundColor Green
+        Add-Content -Path $ConfigPsPath -Value (ConvertTo-MonitorWebhookLine -VarName $webhookVar -Url $webhook)
+        Write-Host "(ok) $webhookVar agregado a config.ps1" -ForegroundColor Green
     } else {
-        Write-Warning "Sin TEAMS_WEBHOOK_URL el monitor no va a poder notificar. Agregalo despues a config.ps1."
+        Write-Warning "Sin $webhookVar el monitor no va a poder notificar. Agregalo despues a config.ps1."
     }
 }
 

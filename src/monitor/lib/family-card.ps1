@@ -3,7 +3,8 @@
 
   Dot-source this file. Exported functions:
     New-FamilyCard   builds the Teams message (Adaptive Card 1.4) from an Invoke-FamilyReview result
-    Send-FamilyCard  posts it (UTF-8 bytes) or, with -DryRunDir, writes the JSON and posts nothing
+    New-BudgetCard   builds the notice that the monthly budget of a project was reached
+    Send-FamilyCard  posts a card (UTF-8 bytes) or, with -DryRunDir, writes the JSON and posts nothing
 
   Windows PowerShell 5.1, StrictMode Latest compatible. Pure ASCII on purpose: Spanish text is
   written with \uXXXX escapes and decoded by ConvertFrom-CardText.
@@ -123,6 +124,41 @@ function New-FamilyCard {
     }
 }
 
+function New-BudgetCard {
+    param(
+        [Parameter(Mandatory)][string]$ProjectName,
+        [Parameter(Mandatory)][string]$Month,
+        [Parameter(Mandatory)][decimal]$SpentUsd,
+        [Parameter(Mandatory)][decimal]$LimitUsd,
+        [Parameter(Mandatory)][int]$Waiting
+    )
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $lines = @(
+        "Gastado en $Month (UTC): USD $($SpentUsd.ToString('0.00', $inv))",
+        ((ConvertFrom-CardText 'L\u00edmite mensual: USD ') + $LimitUsd.ToString('0.00', $inv)),
+        "Familias en espera: $Waiting"
+    )
+    $resume = ConvertFrom-CardText 'Las revisiones se reanudan el pr\u00f3ximo mes o al aumentar monthlyBudgetUsd en el config.json del proyecto. Las familias en espera no se pierden.'
+    return @{
+        type        = 'message'
+        attachments = @(
+            @{
+                contentType = 'application/vnd.microsoft.card.adaptive'
+                content     = @{
+                    '$schema' = 'http://adaptivecards.io/schemas/adaptive-card.json'
+                    type      = 'AdaptiveCard'
+                    version   = '1.4'
+                    body      = @(
+                        @{ type = 'TextBlock'; text = "Presupuesto mensual alcanzado: $ProjectName"; weight = 'Bolder'; size = 'Medium'; color = 'Warning'; wrap = $true },
+                        @{ type = 'TextBlock'; text = ($lines -join "`n`n"); wrap = $true },
+                        @{ type = 'TextBlock'; text = $resume; wrap = $true }
+                    )
+                }
+            }
+        )
+    }
+}
+
 function Get-FamilyCardId {
     # Family id carried by the card (first body element id "family-<id>"), or 0.
     param([Parameter(Mandatory)][hashtable]$Card)
@@ -171,7 +207,7 @@ function Send-FamilyCard {
         Invoke-RestMethod -Method POST -Uri $WebhookUrl -Body $bytes -ContentType 'application/json; charset=utf-8' -ErrorAction Stop | Out-Null
     } catch {
         # Never echo the webhook URL (it is a secret).
-        throw "Send-FamilyCard: POST to the Teams webhook failed: $($_.Exception.Message)"
+        throw "Send-FamilyCard: POST to the Teams webhook failed: $($_.Exception.Message.Replace($WebhookUrl, '(webhook URL)'))"
     }
     return $null
 }

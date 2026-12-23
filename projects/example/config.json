@@ -7,5 +7,6 @@
   "includeProjectRootArea": false,
   "quietPeriodMinutes": 30,
   "maxFamiliesPerCycle": 3,
-  "reviewTimeoutMinutes": 120
+  "reviewTimeoutMinutes": 120,
+  "monthlyBudgetUsd": 100
 }

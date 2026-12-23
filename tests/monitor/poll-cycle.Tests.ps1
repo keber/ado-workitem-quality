@@ -17,6 +17,7 @@ BeforeAll {
     # written separately); every test replaces them with Pester mocks.
     function Invoke-FamilyReview { param([string]$RepoRoot, [string]$Project, [int]$FamilyId, [string]$ClaudeExe, [int]$TimeoutMinutes, [string]$LogDir, [scriptblock]$OnStarted) throw 'stub' }
     function New-FamilyCard { param($Result, [string]$FamilyTitle, [string]$Org, [string]$AdoProject) throw 'stub' }
+    function New-BudgetCard { param([string]$ProjectName, [string]$Month, [decimal]$SpentUsd, [decimal]$LimitUsd, [int]$Waiting) throw 'stub' }
     function Send-FamilyCard { param([hashtable]$Card, [string]$CardJson, [string]$WebhookUrl, [string]$DryRunDir) throw 'stub' }
 
     $script:T0 = [datetime]::SpecifyKind([datetime]'2026-11-30T12:00:00', [System.DateTimeKind]::Utc)
@@ -94,12 +95,14 @@ BeforeAll {
 
     function New-StateDir { $d = Join-Path $TestDrive ([guid]::NewGuid().ToString('N')); New-Item -ItemType Directory -Path $d | Out-Null; return $d }
 
-    function Invoke-Cycle($Fake, [string]$StateDir, [datetime]$Now, [int]$Max = 10, [int]$Quiet = 30, [switch]$DryRun, [int[]]$Explicit = @()) {
+    function Invoke-Cycle($Fake, [string]$StateDir, [datetime]$Now, [int]$Max = 10, [int]$Quiet = 30, [switch]$DryRun, [int[]]$Explicit = @(), $Budget = $null) {
         $review = @{ RepoRoot = 'C:\fake-repo'; Project = 'demo'; LogDir = (Join-Path $StateDir 'logs'); DryRun = [bool]$DryRun; DryRunReview = $false }
         $card = @{ Org = 'org'; AdoProject = 'proj'; WebhookUrl = 'unused' }
         if ($DryRun) { $card.DryRunDir = Join-Path $StateDir 'dry-run-cards' }
+        $opt = @{}
+        if ($null -ne $Budget) { $opt.MonthlyBudgetUsd = $Budget }
         return Invoke-MonitorRun -StateDir $StateDir -Now $Now -QuietMinutes $Quiet -MaxFamilies $Max -LookbackDays 7 `
-            -Ado $Fake.Ado -Review $review -Card $card -ExplicitIds $Explicit
+            -Ado $Fake.Ado -Review $review -Card $card -ExplicitIds $Explicit @opt
     }
 }
 
@@ -516,6 +519,133 @@ Describe 'monitor cycle' {
             $text = [System.IO.File]::ReadAllText($path)
             $text | Should -Not -Match 'New-TimeSpan -Hours 1\)'
             $text | Should -Match 'MultipleInstances IgnoreNew'
+        }
+    }
+
+    Context 'monthly budget' {
+        BeforeEach {
+            $script:Cost = 4; $script:Launched = $true
+            Mock Invoke-FamilyReview {
+                [pscustomobject]@{ FamilyId = $FamilyId; Status = 'ok'; Verdict = 'APPROVED'; FolderPath = 'x'; OpenQuestions = @(); Error = $null; LogPath = $null; CostUsd = $script:Cost; Launched = $script:Launched }
+            }
+            Mock New-BudgetCard { @{ family = 0; budget = $true; spent = $SpentUsd; limit = $LimitUsd; waiting = $Waiting; project = $ProjectName; month = $Month } }
+            $script:Dir = New-StateDir
+            $script:Fake = New-BulkLoad   # due: 100, 200, 300, 400
+            function Get-State { Read-MonitorState (Join-Path $script:Dir 'monitor-state.json') }
+        }
+
+        It 'without a budget reviews everything, records the spend and sends no notice' {
+            $s = Invoke-Cycle $Fake $Dir $T0
+            @($s.Reviewed).Count | Should -Be 4
+            (Get-State).spend['2026-11'] | Should -Be 16
+            (Get-State).lastRuns['100'].costUsd | Should -Be 4
+            $s.Budget.LimitUsd | Should -BeNullOrEmpty
+            Should -Invoke New-BudgetCard -Times 0 -Exactly
+        }
+
+        It 'stops mid-cycle when the budget is reached and keeps the rest pending' {
+            $s = Invoke-Cycle $Fake $Dir $T0 -Budget 7.5
+            @($s.Reviewed) | Should -Be @(100, 200)   # 4 < 7.5, then 8 >= 7.5: overshoot by one review
+            @($s.Pending) | Should -Be @(300, 400)
+            $s.Budget.Reached | Should -BeTrue
+            $s.Budget.SpentUsd | Should -Be 8
+            $s.Budget.Waiting | Should -Be 2
+            Should -Invoke New-BudgetCard -Times 1 -Exactly -ParameterFilter { $ProjectName -eq 'demo' -and $Month -eq '2026-11' -and $SpentUsd -eq 8 -and $LimitUsd -eq 7.5 -and $Waiting -eq 2 }
+        }
+
+        It 'counts as waiting the due families beyond the per-cycle cap too' {
+            Invoke-Cycle $Fake $Dir $T0 -Max 1 -Budget 4 | Out-Null
+            Should -Invoke New-BudgetCard -Times 0 -Exactly   # the cap stopped that cycle, not the budget
+            $s = Invoke-Cycle $Fake $Dir $T0.AddMinutes(30) -Max 1 -Budget 4
+            $s.Budget.Waiting | Should -Be 3
+            @($s.Pending) | Should -Be @(200, 300, 400)
+        }
+
+        It 'sends the notice once per month and limit, and again after the limit is raised' {
+            Invoke-Cycle $Fake $Dir $T0 -Budget 4 | Out-Null
+            Invoke-Cycle $Fake $Dir $T0.AddMinutes(30) -Budget 4 | Out-Null
+            Should -Invoke New-BudgetCard -Times 1 -Exactly
+            $s = Invoke-Cycle $Fake $Dir $T0.AddMinutes(60) -Budget 8
+            @($s.Reviewed) | Should -Be @(200)
+            Should -Invoke New-BudgetCard -Times 2 -Exactly
+            Invoke-Cycle $Fake $Dir $T0.AddMinutes(90) -Budget 8.0 | Out-Null
+            Invoke-Cycle $Fake $Dir $T0.AddMinutes(120) -Budget 4 | Out-Null
+            Should -Invoke New-BudgetCard -Times 2 -Exactly
+        }
+
+        It 'sends no notice when the budget is spent but no family is due' {
+            Invoke-Cycle $Fake $Dir $T0 -Budget 16 | Out-Null
+            $s = Invoke-Cycle $Fake $Dir $T0.AddMinutes(30) -Budget 16
+            $s.Budget.Reached | Should -BeTrue
+            Should -Invoke New-BudgetCard -Times 0 -Exactly
+        }
+
+        It 'retries a notice that was not delivered on the next cycle, without throwing' {
+            $script:FailNotice = 1
+            Mock Send-FamilyCard {
+                if ($Card.ContainsKey('budget') -and $script:FailNotice -gt 0) { $script:FailNotice--; throw 'webhook 500' }
+            }
+            Invoke-Cycle $Fake $Dir $T0 -Budget 4 -WarningAction SilentlyContinue | Out-Null
+            (Get-State).budgetNotices.Count | Should -Be 0
+            Invoke-Cycle $Fake $Dir $T0.AddMinutes(30) -Budget 4 | Out-Null
+            (Get-State).budgetNotices.Count | Should -Be 1
+            Invoke-Cycle $Fake $Dir $T0.AddMinutes(60) -Budget 4 | Out-Null
+            Should -Invoke Send-FamilyCard -Times 2 -Exactly -ParameterFilter { $Card.ContainsKey('budget') }
+        }
+
+        It 'resumes the waiting families when the UTC month changes' {
+            Invoke-Cycle $Fake $Dir $T0 -Budget 4 | Out-Null
+            @((Invoke-Cycle $Fake $Dir ([datetime]'2026-11-30T23:59:00Z').ToUniversalTime() -Budget 4).Reviewed).Count | Should -Be 0
+            $s = Invoke-Cycle $Fake $Dir ([datetime]'2026-12-01T00:01:00Z').ToUniversalTime() -Budget 8
+            @($s.Reviewed) | Should -Be @(200, 300)
+            (Get-State).spend['2026-11'] | Should -Be 4
+            (Get-State).spend['2026-12'] | Should -Be 8
+        }
+
+        It 'counts 15 for a launched review of unknown cost and 0 for one that never launched' {
+            $script:Cost = $null
+            Invoke-Cycle $Fake $Dir $T0 -Max 1 | Out-Null
+            (Get-State).spend['2026-11'] | Should -Be 15
+            (Get-State).lastRuns['100'].costUsd | Should -BeNullOrEmpty
+            $script:Launched = $false
+            Invoke-Cycle $Fake $Dir $T0.AddMinutes(30) -Max 1 | Out-Null
+            (Get-State).spend['2026-11'] | Should -Be 15
+        }
+
+        It 'counts 15 when the review throws after claude started, 0 when it throws before' {
+            Mock Invoke-FamilyReview { if ($FamilyId -eq 100) { & $OnStarted 4242 ([datetime]::UtcNow) }; throw 'boom' }
+            Invoke-Cycle $Fake $Dir $T0 -Max 2 | Out-Null
+            (Get-State).spend['2026-11'] | Should -Be 15
+        }
+
+        It 'counts an interrupted review as <Expected> with child PID <ChildPid>, in the month it ran' -ForEach @(@{ ChildPid = 999999; Expected = 15 }, @{ ChildPid = $null; Expected = 0 }) {
+            Invoke-Cycle $Fake $Dir $T0 -Max 1 | Out-Null
+            $st = Get-State
+            $st.inProgress = @{ familyId = 200; title = 'x'; startedAt = (Format-MonitorUtc $T0); cycleNow = (Format-MonitorUtc $T0); pollerPid = 999999; childPid = $ChildPid; childStartedAt = $null; keepPending = $false }
+            Save-MonitorState -State $st -Path (Join-Path $Dir 'monitor-state.json')
+            Invoke-Cycle $Fake $Dir $T0.AddDays(2) -Max 1 | Out-Null
+            (Get-State).spend['2026-11'] | Should -Be (4 + $Expected)
+            (Get-State).spend['2026-12'] | Should -Be 4
+        }
+
+        It 'never blocks an explicit run, but warns and records its spend' {
+            Invoke-Cycle $Fake $Dir $T0 -Budget 4 | Out-Null
+            $out = @(Invoke-Cycle $Fake $Dir $T0.AddMinutes(5) -Explicit @(300, 400) -Budget 4 3>&1)
+            $s = @($out | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] })[-1]
+            @($s.Reviewed) | Should -Be @(300, 400)
+            ($out | Where-Object { $_ -is [System.Management.Automation.WarningRecord] } | Out-String) | Should -Match 'USD 4\.00'
+            (Get-State).spend['2026-11'] | Should -Be 12
+            Should -Invoke New-BudgetCard -Times 1 -Exactly   # only the first, polling cycle
+        }
+
+        It 'a dry run costs nothing and writes the notice to the dry-run folder' {
+            Invoke-Cycle $Fake $Dir $T0 -DryRun -Max 1 | Out-Null
+            $st = Get-State
+            $st.spend.Count | Should -Be 0
+            $st.spend['2026-11'] = 5
+            Save-MonitorState -State $st -Path (Join-Path $Dir 'monitor-state.json')
+            Invoke-Cycle $Fake $Dir $T0.AddMinutes(30) -DryRun -Budget 5 | Out-Null
+            Should -Invoke Send-FamilyCard -Times 1 -Exactly -ParameterFilter { $Card.ContainsKey('budget') -and $DryRunDir -eq (Join-Path $Dir 'dry-run-cards') }
         }
     }
 

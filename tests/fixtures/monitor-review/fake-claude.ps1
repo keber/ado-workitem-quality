@@ -5,6 +5,7 @@
     FAKE_CLAUDE_RECORD   path of a JSON file where args, cwd, stdin, PID, env var NAMES and the
                          --settings file (path, content, BOM flag) are recorded
     FAKE_CLAUDE_FIXTURE  folder whose files are copied into the family folder (success mode)
+    FAKE_CLAUDE_COST     optional raw JSON value of total_cost_usd in the result (success, fail, novalidation)
     FAKE_CLAUDE_PROJECT  project name;  FAKE_CLAUDE_FAMILY  family id
   Pure ASCII.
 #>
@@ -39,11 +40,13 @@ $json = $record | ConvertTo-Json -Depth 5
 
 $folder = Join-Path (Join-Path (Join-Path (Get-Location).Path 'reviews') $env:FAKE_CLAUDE_PROJECT) $env:FAKE_CLAUDE_FAMILY
 
+$cost = if ($env:FAKE_CLAUDE_COST) { ',"total_cost_usd":' + $env:FAKE_CLAUDE_COST } else { '' }
+
 switch ($env:FAKE_CLAUDE_MODE) {
     'success' {
         New-Item -ItemType Directory -Path $folder -Force | Out-Null
         Copy-Item -Path (Join-Path $env:FAKE_CLAUDE_FIXTURE '*') -Destination $folder -Force
-        Write-Output '{"type":"result","subtype":"success","is_error":false,"result":"ok"}'
+        Write-Output ('{"type":"result","subtype":"success","is_error":false,"result":"ok"' + $cost + '}')
         exit 0
     }
     'badverdict' {
@@ -52,10 +55,11 @@ switch ($env:FAKE_CLAUDE_MODE) {
         exit 0
     }
     'novalidation' {
-        Write-Output '{"type":"result","subtype":"success","is_error":true,"result":"blocking error: item not found"}'
+        Write-Output ('{"type":"result","subtype":"success","is_error":true,"result":"blocking error: item not found"' + $cost + '}')
         exit 0
     }
     'fail' {
+        if ($cost) { Write-Output ('{"type":"result","subtype":"error_during_execution","is_error":true' + $cost + '}') }
         [Console]::Error.WriteLine('fake failure')
         exit 3
     }

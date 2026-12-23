@@ -5,7 +5,7 @@
 
 .NOTES
   Requires detection.ps1 and, at call time, Invoke-FamilyReview / New-FamilyCard /
-  Send-FamilyCard (src/monitor/lib/family-review.ps1 and family-card.ps1).
+  New-BudgetCard / Send-FamilyCard (src/monitor/lib/family-review.ps1 and family-card.ps1).
   ADO access is injected as scriptblocks in -Ado so the cycle is testable without network:
     QueryChanged : param([datetime]$SinceUtc) -> raw work items ({id, fields}) changed since then
     GetItems     : param([int[]]$Ids)         -> raw work items for those IDs (parents, -WorkItemId)
@@ -263,6 +263,9 @@ function Resolve-MonitorInterruptedFamily {
         OpenQuestions = @(); Error = 'interrupted (cycle killed)'; LogPath = $null
     }
     $c = Send-MonitorFamilyCard -Result $result -FamilyTitle ([string](Get-MonitorField $m 'title')) -Card $Card
+    # Charged to the month of the killed cycle.
+    $ranAt = Get-MonitorField $m 'cycleNow'
+    Add-MonitorSpend -State $State -Result $result -At $(if ($ranAt) { $ranAt } else { $Now }) -ChildPid $childPid
     Set-MonitorFamilyOutcome -State $State -FamilyId $famId -Result $result -Now $Now -CardSent $c.CardSent -CardError $c.CardError -CardJson $c.CardJson `
         -KeepPending:([bool](Get-MonitorField $m 'keepPending'))
     $State.inProgress = $null
@@ -333,6 +336,32 @@ function Remove-MonitorClosedFamilies {
     }
 }
 
+function Send-MonitorBudgetNotice {
+    # One Teams notice per month and limit. Recorded only once delivered, so a failed delivery is
+    # retried by the next blocked cycle. A delivery error never throws.
+    param(
+        [Parameter(Mandatory)][hashtable]$State,
+        [Parameter(Mandatory)][string]$StatePath,
+        [Parameter(Mandatory)]$Budget,
+        [Parameter(Mandatory)][string]$ProjectName,
+        [Parameter(Mandatory)][hashtable]$Card
+    )
+    # G29 drops trailing zeros: 100 and 100.0 are the same limit.
+    $key = '{0}|{1}' -f $Budget.Month, $Budget.LimitUsd.ToString('G29', [System.Globalization.CultureInfo]::InvariantCulture)
+    if ($State.budgetNotices.ContainsKey($key)) { return }
+    try {
+        $sp = @{ WebhookUrl = $Card.WebhookUrl }
+        $sp.Card = New-BudgetCard -ProjectName $ProjectName -Month $Budget.Month -SpentUsd $Budget.SpentUsd -LimitUsd $Budget.LimitUsd -Waiting $Budget.Waiting
+        if ($Card.ContainsKey('DryRunDir') -and $Card.DryRunDir) { $sp.DryRunDir = $Card.DryRunDir }
+        Send-FamilyCard @sp | Out-Null
+    } catch {
+        Write-Warning "Aviso de presupuesto no enviado (se reintenta en el proximo ciclo): $($_.Exception.Message)"
+        return
+    }
+    $State.budgetNotices[$key] = Format-MonitorUtc ([datetime]::UtcNow)
+    Save-MonitorState -State $State -Path $StatePath
+}
+
 function Invoke-MonitorRun {
     param(
         [Parameter(Mandatory)][string]$StateDir,
@@ -343,7 +372,9 @@ function Invoke-MonitorRun {
         [Parameter(Mandatory)][hashtable]$Ado,
         [Parameter(Mandatory)][hashtable]$Review,
         [Parameter(Mandatory)][hashtable]$Card,
-        [int[]]$ExplicitIds = @()
+        [int[]]$ExplicitIds = @(),
+        # USD per UTC month; 0 = no limit. Checked before each review, so one review may overshoot it.
+        [decimal]$MonthlyBudgetUsd = 0
     )
     $nowUtc = ConvertTo-MonitorUtc $Now
     $statePath  = Join-Path $StateDir 'monitor-state.json'
@@ -351,7 +382,7 @@ function Invoke-MonitorRun {
     $legacyPath = Join-Path $StateDir 'cursor.json'
     $summary = [pscustomobject]@{
         Skipped = $null; Baseline = $false; Since = $null; Detected = @(); Families = @()
-        Reviewed = @(); Cards = @(); Deferred = 0; Pending = @(); Interrupted = @(); Closed = @()
+        Reviewed = @(); Cards = @(); Deferred = 0; Pending = @(); Interrupted = @(); Closed = @(); Budget = $null
     }
 
     $lock = Enter-MonitorLock -Path $lockPath
@@ -378,6 +409,7 @@ function Invoke-MonitorRun {
             if ($null -ne $interrupted) { $summary.Interrupted = @($interrupted) }
         }
         $acCache = @{}
+        $summary.Budget = Get-MonitorBudgetStatus -State $state -Now $nowUtc -LimitUsd $MonthlyBudgetUsd
 
         if ($ExplicitIds.Count -gt 0) {
             # Explicit IDs: families due immediately; cursor, items and pending untouched.
@@ -388,6 +420,9 @@ function Invoke-MonitorRun {
                     [pscustomobject]@{ FamilyId = [int]$_.Name; Title = ($_.Group | Select-Object -First 1).FamilyTitle }
                 })
             $summary.Families = @($fams | ForEach-Object { $_.FamilyId })
+            if ($summary.Budget.Reached) {
+                Write-Warning "Presupuesto de $($summary.Budget.Month) alcanzado (USD $(Format-MonitorUsd $summary.Budget.SpentUsd) de $(Format-MonitorUsd $MonthlyBudgetUsd)): la revision pedida explicitamente se ejecuta igual."
+            }
             foreach ($f in $fams) {
                 Write-Host "(info) Revisando familia $($f.FamilyId) (pedida explicitamente)" -ForegroundColor Cyan
                 # Record marker/outcome only in an existing state: creating the file here would
@@ -400,9 +435,11 @@ function Invoke-MonitorRun {
                 $summary.Reviewed += $r.FamilyId
                 if ($r.CardPath) { $summary.Cards += $r.CardPath }
                 if ($stateExisted) {
+                    Add-MonitorSpend -State $state -Result $r.Result -At $nowUtc -ChildPid $state.inProgress.childPid
                     Set-MonitorFamilyOutcome -State $state -FamilyId $f.FamilyId -Result $r.Result -Now $nowUtc -CardSent $r.CardSent -CardError $r.CardError -CardJson $r.CardJson -KeepPending
                     $state.inProgress = $null
                     Save-MonitorState -State $state -Path $statePath
+                    $summary.Budget = Get-MonitorBudgetStatus -State $state -Now $nowUtc -LimitUsd $MonthlyBudgetUsd
                 }
             }
             return $summary
@@ -447,14 +484,23 @@ function Invoke-MonitorRun {
             Write-Host "(info) $($due.DueTotal) familia(s) listas; tope $MaxFamilies por ciclo, $($due.Deferred) quedan para el proximo ciclo." -ForegroundColor Cyan
         }
         foreach ($f in $due.Due) {
+            if ($summary.Budget.Reached) {
+                # Not started: this family and the rest stay in pending.
+                $summary.Budget.Waiting = $due.DueTotal - $summary.Reviewed.Count
+                Write-Host "(info) Presupuesto de $($summary.Budget.Month) alcanzado: USD $(Format-MonitorUsd $summary.Budget.SpentUsd) de $(Format-MonitorUsd $MonthlyBudgetUsd); $($summary.Budget.Waiting) familia(s) en espera." -ForegroundColor Yellow
+                Send-MonitorBudgetNotice -State $state -StatePath $statePath -Budget $summary.Budget -ProjectName $Review.Project -Card $Card
+                break
+            }
             Write-Host "(info) Revisando familia $($f.FamilyId) '$($f.Title)'" -ForegroundColor Cyan
             $onStarted = Start-MonitorFamilyMarker -State $state -StatePath $statePath -FamilyId $f.FamilyId -Title $f.Title -Now $nowUtc
             $r = Invoke-MonitorFamily -FamilyId $f.FamilyId -FamilyTitle $f.Title -Review $Review -Card $Card -OnStarted $onStarted
             $summary.Reviewed += $r.FamilyId
             if ($r.CardPath) { $summary.Cards += $r.CardPath }
+            Add-MonitorSpend -State $state -Result $r.Result -At $nowUtc -ChildPid $state.inProgress.childPid
             Set-MonitorFamilyOutcome -State $state -FamilyId $f.FamilyId -Result $r.Result -Now $nowUtc -CardSent $r.CardSent -CardError $r.CardError -CardJson $r.CardJson
             $state.inProgress = $null
             Save-MonitorState -State $state -Path $statePath
+            $summary.Budget = Get-MonitorBudgetStatus -State $state -Now $nowUtc -LimitUsd $MonthlyBudgetUsd
             Write-Host "(ok) Familia $($f.FamilyId): $($r.Result.Status)$(if ($r.Result.Verdict) { ' / ' + $r.Result.Verdict })" -ForegroundColor Green
         }
         $summary.Pending = @($state.pending.Keys | ForEach-Object { [int]$_ } | Sort-Object)

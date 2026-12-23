@@ -58,7 +58,8 @@ $script:FamilyReviewDisallowedTools = @(
 )
 
 # Environment variables holding secrets (config.example.ps1 and the ADO library PAT fallback).
-# They are removed from the child claude environment; the wi-reader loads config.ps1 itself.
+# They are removed from the child claude environment, with every other TEAMS_WEBHOOK_URL* variable
+# (webhooks per project); the wi-reader loads config.ps1 itself.
 $script:FamilyReviewSecretEnvVars = @('ADO_PAT', 'AZURE_DEVOPS_EXT_PAT', 'TEAMS_WEBHOOK_URL')
 
 function Get-FamilyReviewPrompt {
@@ -298,6 +299,10 @@ function Invoke-FamilyReview {
         OpenQuestions = @()
         Error         = $null
         LogPath       = $null
+        # total_cost_usd reported by claude; $null when unavailable.
+        CostUsd       = $null
+        # True once the claude process started, whatever happened next.
+        Launched      = $false
     }
 
     if ($Project -notmatch '^[a-z0-9-]+$') {
@@ -385,6 +390,9 @@ function Invoke-FamilyReview {
         foreach ($name in $script:FamilyReviewSecretEnvVars) {
             if ($psi.EnvironmentVariables.ContainsKey($name)) { $psi.EnvironmentVariables.Remove($name) }
         }
+        foreach ($name in @($psi.EnvironmentVariables.Keys)) {
+            if ($name.StartsWith('TEAMS_WEBHOOK_URL', [System.StringComparison]::OrdinalIgnoreCase)) { $psi.EnvironmentVariables.Remove($name) }
+        }
 
         Add-Log "command=$($psi.FileName) $($psi.Arguments)"
         Add-Log "cwd=$RepoRoot"
@@ -392,6 +400,7 @@ function Invoke-FamilyReview {
         $proc = New-Object System.Diagnostics.Process
         $proc.StartInfo = $psi
         [void]$proc.Start()
+        $result.Launched = $true
         if ($OnStarted) {
             try {
                 $childStart = $null
@@ -454,11 +463,13 @@ function Invoke-FamilyReview {
     Add-Log '----- stderr -----'
     Add-Log $stderr
 
-    # Optional detail from --output-format json (used only to enrich error messages).
+    # Cost and optional error detail from --output-format json.
     $cliError = $null
     if ($stdout) {
         try {
             $j = $stdout | ConvertFrom-Json -ErrorAction Stop
+            $cost = $j.PSObject.Properties['total_cost_usd']
+            if ($cost -and $cost.Value -is [System.ValueType] -and $cost.Value -isnot [bool] -and $cost.Value -ge 0) { $result.CostUsd = [decimal]$cost.Value }
             $isErr = $j.PSObject.Properties['is_error']
             if ($isErr -and $isErr.Value) {
                 $sub = $j.PSObject.Properties['subtype']

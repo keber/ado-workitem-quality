@@ -1,8 +1,9 @@
 <#
 .SYNOPSIS
   Pure detection helpers for the monitor (roadmap v1 steps 1, 2 and 4): content hash per work
-  item, family resolution, monitor state (load/save/update), quiet period, per-cycle cap and the
-  run lock. No ADO calls in here: the poller fetches and passes raw work items in.
+  item, family resolution, scope by root work items, monthly spend, monitor state
+  (load/save/update), quiet period, per-cycle cap and the run lock. No ADO calls in here: the
+  poller fetches and passes raw work items in.
 
 .NOTES
   Dot-source it. Keep this file pure ASCII (Windows PowerShell 5.1 parses BOM-less .ps1 files as
@@ -161,6 +162,136 @@ function Resolve-MonitorFamilyId {
 
 #endregion
 
+#region -- Scope by root work items (config rootWorkItemIds) --
+
+function Get-MonitorRootWorkItemIds {
+    # Validated rootWorkItemIds of config.json; nothing when the key is absent. A key that is
+    # present but malformed throws: it must never silently mean "no filter".
+    param([Parameter(Mandatory)]$Config)
+    $p = $Config.PSObject.Properties['rootWorkItemIds']
+    if (-not $p) { return @() }
+    $bad = "config.json: 'rootWorkItemIds' must be a non-empty array of positive integers, for example [1001]. Remove the key to watch the whole area."
+    if ($p.Value -isnot [array] -or $p.Value.Count -eq 0) { throw $bad }
+    foreach ($v in $p.Value) {
+        if (($v -isnot [int] -and $v -isnot [long]) -or $v -le 0 -or $v -gt [int]::MaxValue) { throw $bad }
+    }
+    $ids = @($p.Value | ForEach-Object { [int]$_ } | Select-Object -Unique)
+    # The roots are verified with one workitemsbatch call, which accepts at most 200 IDs.
+    if ($ids.Count -gt 200) { throw "config.json: 'rootWorkItemIds' accepts at most 200 IDs." }
+    return $ids
+}
+
+function Get-MonitorDescendantsQuery {
+    # WIQL link query: every work item under the roots, at any depth.
+    param([Parameter(Mandatory)][int[]]$RootIds)
+    return @"
+SELECT [System.Id]
+FROM WorkItemLinks
+WHERE [Source].[System.Id] IN ($($RootIds -join ', '))
+AND [System.Links.LinkType] = 'System.LinkTypes.Hierarchy-Forward'
+MODE (Recursive)
+"@
+}
+
+function Get-MonitorLinkTargetIds {
+    # Target IDs of a link query response. ADO also lists each root as a target without source, so
+    # the roots are part of the result.
+    param($Response)
+    foreach ($rel in @(Get-MonitorField $Response 'workItemRelations')) {
+        $id = Get-MonitorField (Get-MonitorField $rel 'target') 'id'
+        if ($null -ne $id) { [int]$id }
+    }
+}
+
+function Assert-MonitorRootsExist {
+    # RawItems: what ADO returned for the roots with errorPolicy omit (null for a missing item).
+    param(
+        [Parameter(Mandatory)][int[]]$RootIds,
+        [object[]]$RawItems = @()
+    )
+    $found = @($RawItems | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_.id })
+    $missing = @($RootIds | Where-Object { $found -notcontains $_ })
+    if ($missing.Count -gt 0) {
+        throw "config.json: 'rootWorkItemIds' names work items that do not exist in ADO or cannot be read: $($missing -join ', ')."
+    }
+}
+
+function Select-MonitorIdsInScope {
+    param([int[]]$Ids = @(), [int[]]$ScopeIds = @())
+    $set = New-Object 'System.Collections.Generic.HashSet[int]'
+    foreach ($i in $ScopeIds) { [void]$set.Add($i) }
+    foreach ($i in $Ids) { if ($set.Contains($i)) { $i } }
+}
+
+#endregion
+
+#region -- Monthly spend (config monthlyBudgetUsd) --
+
+# Charged for a launched review whose cost is unknown (timeout, killed, unreadable output).
+# Conservative on purpose: the most expensive review observed cost about 14 USD.
+function Get-MonitorUnknownCostUsd { return [decimal]15 }
+
+function Get-MonitorMonthlyBudget {
+    # Validated monthlyBudgetUsd of config.json; 0 (no limit) only when the key is absent. A key
+    # that is present but malformed throws: it must never silently mean "unlimited".
+    param([Parameter(Mandatory)]$Config)
+    $p = $Config.PSObject.Properties['monthlyBudgetUsd']
+    if (-not $p) { return [decimal]0 }
+    $v = $p.Value
+    $value = [decimal]0
+    if ($v -is [int] -or $v -is [long] -or $v -is [decimal] -or $v -is [double]) {
+        try { $value = [decimal]$v } catch { $value = [decimal]0 }
+    }
+    if ($value -le 0) { throw "config.json: 'monthlyBudgetUsd' must be a positive number, for example 100. Remove the key for no limit." }
+    return $value
+}
+
+function Format-MonitorUsd {
+    param([decimal]$Value)
+    return $Value.ToString('0.00', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Get-MonitorSpendMonth {
+    param([Parameter(Mandatory)]$At)
+    return (ConvertTo-MonitorUtc $At).ToString('yyyy-MM', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Add-MonitorSpend {
+    # Adds the cost of one review to its UTC month. Launched: result property, or -ChildPid (child
+    # PID of the in-progress marker) when the review was interrupted or threw.
+    param(
+        [Parameter(Mandatory)][hashtable]$State,
+        [Parameter(Mandatory)]$Result,
+        [Parameter(Mandatory)]$At,
+        $ChildPid = $null
+    )
+    if (-not [bool](Get-MonitorField $Result 'Launched') -and -not $ChildPid) { return }
+    $cost = Get-MonitorField $Result 'CostUsd'
+    if ($null -eq $cost) { $cost = Get-MonitorUnknownCostUsd }
+    $month = Get-MonitorSpendMonth $At
+    $State.spend[$month] = [decimal]$State.spend[$month] + [decimal]$cost
+}
+
+function Get-MonitorBudgetStatus {
+    # LimitUsd 0 = no limit (reported as $null). Waiting is filled in when the budget blocks.
+    param(
+        [Parameter(Mandatory)][hashtable]$State,
+        [Parameter(Mandatory)]$Now,
+        [decimal]$LimitUsd = 0
+    )
+    $month = Get-MonitorSpendMonth $Now
+    $spent = [decimal]$State.spend[$month]
+    return [pscustomobject]@{
+        Month    = $month
+        SpentUsd = $spent
+        LimitUsd = $(if ($LimitUsd -gt 0) { $LimitUsd } else { $null })
+        Reached  = ($LimitUsd -gt 0 -and $spent -ge $LimitUsd)
+        Waiting  = 0
+    }
+}
+
+#endregion
+
 #region -- State --
 
 function Get-MonitorStateSchemaVersion { return 1 }
@@ -182,6 +313,10 @@ function New-MonitorState {
         inProgress    = $null
         # Cards whose delivery failed, keyed by family id (delivery is retried, never the review).
         pendingCards  = @{}
+        # USD spent on reviews per UTC month ("2026-12" = 41.5).
+        spend         = @{}
+        # Budget notices already delivered, keyed "<month>|<limit>".
+        budgetNotices = @{}
     }
 }
 
@@ -211,7 +346,7 @@ function Read-MonitorState {
     if ([int]$state.schemaVersion -ne (Get-MonitorStateSchemaVersion)) {
         throw "Monitor state '$Path' has schemaVersion $($state.schemaVersion); this monitor understands $(Get-MonitorStateSchemaVersion)."
     }
-    foreach ($k in 'items', 'pending', 'lastRuns', 'pendingCards') {
+    foreach ($k in 'items', 'pending', 'lastRuns', 'pendingCards', 'spend', 'budgetNotices') {
         if (-not $state.ContainsKey($k) -or $null -eq $state[$k]) { $state[$k] = @{} }
     }
     if (-not $state.ContainsKey('cursor') -or $null -eq $state.cursor) { $state.cursor = @{ lastChangedDate = $null } }
@@ -351,6 +486,8 @@ function Set-MonitorFamilyOutcome {
         error      = (Get-MonitorField $Result 'Error')
         folderPath = (Get-MonitorField $Result 'FolderPath')
         logPath    = (Get-MonitorField $Result 'LogPath')
+        # Reported cost; null when unknown or when nothing ran.
+        costUsd    = (Get-MonitorField $Result 'CostUsd')
         cardSent   = $CardSent
         cardError  = $(if ($CardError) { $CardError } else { $null })
     }

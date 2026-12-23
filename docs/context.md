@@ -83,7 +83,7 @@ Entry point `src/monitor/poll-and-evaluate.ps1 -Project <name>` (Scheduled Task
 - **Scope.** `projects/<name>/config.json` may set `adoProject` (and `adoOrg`, only together with
   it); they win over `config.ps1` for the poller and for `wi-reader`. An `areaPath` outside that
   project aborts the cycle: the query would return nothing without any error. All projects share the
-  credentials and the Teams webhook of `config.ps1`.
+  credentials of `config.ps1`.
 - **Detection.** WIQL `[System.AreaPath] UNDER '<area>'` on `System.ChangedDate` (day literal one
   day wider than the cursor, exact cut in .NET with a 10-minute overlap). An item counts as
   changed only when the SHA-256 of its normalized title + description + acceptance criteria
@@ -91,6 +91,12 @@ Entry point `src/monitor/poll-and-evaluate.ps1 -Project <name>` (Scheduled Task
   are grouped by family (parent User Story, type verified; else the item itself). Config
   `includeProjectRootArea` (default false) also queries items sitting exactly at the project root
   area: in the reference project most items of one sprint sat there.
+- **Scope by root work items.** Optional config `rootWorkItemIds` (for example `[1001]`): only
+  descendants of those items, at any depth, are detected (the roots too, if their type is watched).
+  Every cycle checks that each root exists and fetches the descendants with a recursive
+  `WorkItemLinks` WIQL; a missing root aborts the cycle, a root without descendants logs a warning.
+  Changed IDs outside the set are dropped before their content is fetched. `-WorkItemId` ignores
+  the filter, and a family already queued when the key is added is still reviewed.
 - **Quiet period.** A family is due when none of its items changed for `quietPeriodMinutes`
   (default 30); a new content change restarts the wait.
 - **Closed families.** Before the per-cycle cap, a due family whose root is in a Completed or
@@ -105,6 +111,15 @@ Entry point `src/monitor/poll-and-evaluate.ps1 -Project <name>` (Scheduled Task
   no re-review runs. The Scheduled Task time limit is `-ExecutionTimeLimitHours` (default 8) of
   `register-scheduled-task.ps1`; it must cover `maxFamiliesPerCycle` x review timeout
   (`reviewTimeoutMinutes`, default 120).
+- **Monthly budget.** Optional config `monthlyBudgetUsd`. The state accumulates the cost of every
+  launched review per UTC month (month of the cycle start), with or without a budget:
+  `total_cost_usd` of the CLI output, or 15 USD when it is unknown (timeout, killed cycle,
+  unreadable output; the most expensive review observed cost about 14). Before each review, spent
+  >= budget starts no more; the due families stay queued until the month changes or the limit is
+  raised. One Teams notice per month and limit, retried each blocked cycle until delivered.
+  `-WorkItemId` is never blocked: it warns, and its cost counts when the state file exists.
+- **Strict limits.** `rootWorkItemIds` or `monthlyBudgetUsd` present but malformed aborts the cycle:
+  a typo must never mean "whole area" or "unlimited".
 - **Headless review.** `claude -p --output-format json --permission-mode dontAsk
   --setting-sources project --strict-mcp-config` with an allowlist (subagents, read tools,
   writes under `reviews/**`, the shell) and denials (web tools). On Windows the headless CLI
@@ -117,9 +132,17 @@ Entry point `src/monitor/poll-and-evaluate.ps1 -Project <name>` (Scheduled Task
 - **Cards.** One card per reviewed family (verdict, open questions per item, local folder path)
   or one failure card. A card whose POST fails is resent by later cycles (delivery only, never
   the review), at most 3 attempts in total; then it stays flagged `cardError` in the state.
+- **Teams channel per project.** Optional config `teamsWebhookEnvVar`: the name of the
+  `config.ps1` variable with the webhook of the project (`TEAMS_WEBHOOK_URL` or
+  `TEAMS_WEBHOOK_URL_<SUFFIX>`, uppercase). Without it, `TEAMS_WEBHOOK_URL`. A malformed name (never
+  echoed: it may be a pasted URL) or an unset variable aborts the cycle before any ADO query or
+  card, with no fallback to the shared channel. The prefix is mandatory so that no other secret can
+  be named and all webhook variables can be stripped from dry runs and from the headless review.
+  Every card uses the webhook in force when it is sent: a pending card retried after the key
+  changed goes to the new channel.
 - **State.** `state/<name>/monitor-state.json` (schema 1, written through a temp file): cursor,
   per item hash, pending families, last run per family, pending cards, in-progress marker,
-  `baselineAt`. First run with only a legacy `cursor.json`: records baseline hashes, queues
+  `spend` per month, delivered budget notices, `baselineAt`. First run with only a legacy `cursor.json`: records baseline hashes, queues
   nothing. An item unknown to the state and created before `baselineAt` is compared with its
   content as of `baselineAt` (ADO `asOf`), so a non-content edit to an old item does not trigger
   a review. Cycle log: `state/<name>/logs/cycle-<date>.log`.
@@ -410,11 +433,17 @@ the roadmap under "After v1". Each entry says what the QA approver checks by han
    Check by hand: if no card arrives for a day or two, look for `Ciclo abortado` in
    `state/<name>/logs/cycle-<date>.log`, then sign in to Azure DevOps again through Git Credential
    Manager.
-9. **No spending limit.** Each full family review costs several US dollars and nothing caps the
-   total: `maxFamiliesPerCycle` only spreads the reviews over time, and a family edited several
-   times is reviewed several times.
+9. **The monthly budget is opt-in and can be overshot.** Each full family review costs several US
+   dollars and a family edited several times is reviewed several times. Without `monthlyBudgetUsd`
+   nothing caps the total. With it, the check runs before each review, so the last one can exceed
+   the limit by its full cost; an unknown cost is an estimate (15 USD); and the spend is counted
+   from the first cycle that recorded it, per project, not per account.
    Check by hand: before adding a project, count the families that changed in the last 30 days
-   with a dry run; afterwards, add up `total_cost_usd` in the `family-*.log` files.
+   with a dry run; compare `spend` in `state/<name>/monitor-state.json` with the real billing.
+10. **Moving a branch under a root is not a change.** With `rootWorkItemIds`, moving a Feature under
+    the Epic does not change the `ChangedDate` of its children, so they are detected only on their
+    next edit. An item that was already in the area at `baselineAt` also needs a content change.
+    Check by hand: after moving a branch, review its families with `-WorkItemId`.
 
 ## Reference case
 
