@@ -12,6 +12,9 @@
     GetAcDefault : param([string]$Type)       -> process default of the AC field for that type, or $null
     GetItemsAsOf : param([int[]]$Ids, [datetime]$AsOfUtc) -> raw work items as they were at that
                    instant, ONLY those that existed and were in the monitored scope then
+    GetFamilyStatus : param([int[]]$Ids) -> {Id, State, Category} per family root that still
+                   exists. Category is the ADO state category (Proposed, InProgress, Resolved,
+                   Completed, Removed) or $null when unknown; a missing ID was deleted.
   Pure ASCII on purpose (Windows PowerShell 5.1).
 #>
 
@@ -309,6 +312,27 @@ function Invoke-MonitorFamily {
     return [pscustomobject]@{ FamilyId = $FamilyId; Result = $result; CardPath = $c.CardPath; CardSent = $c.CardSent; CardError = $c.CardError; CardJson = $c.CardJson }
 }
 
+function Remove-MonitorClosedFamilies {
+    # Drops from pending the due families that are finished or gone, so no review is spent on them.
+    # Runs before the per-cycle cap. Returns the dropped IDs. An unknown category is reviewed.
+    param(
+        [Parameter(Mandatory)][hashtable]$State,
+        [object[]]$Due = @(),
+        [Parameter(Mandatory)][hashtable]$Ado
+    )
+    if ($Due.Count -eq 0) { return @() }
+    $status = @{}
+    foreach ($s in @(& $Ado.GetFamilyStatus ([int[]]@($Due | ForEach-Object { $_.FamilyId })))) { $status[[int]$s.Id] = $s }
+    foreach ($f in $Due) {
+        $s = $status[[int]$f.FamilyId]
+        if ($null -ne $s -and $s.Category -notin 'Completed', 'Removed') { continue }
+        $reason = if ($null -eq $s) { 'ya no existe en ADO' } else { "estado $($s.State)" }
+        Write-Host "(info) Familia $($f.FamilyId) '$($f.Title)' omitida: $reason." -ForegroundColor Yellow
+        $State.pending.Remove([string]$f.FamilyId)
+        $f.FamilyId
+    }
+}
+
 function Invoke-MonitorRun {
     param(
         [Parameter(Mandatory)][string]$StateDir,
@@ -327,7 +351,7 @@ function Invoke-MonitorRun {
     $legacyPath = Join-Path $StateDir 'cursor.json'
     $summary = [pscustomobject]@{
         Skipped = $null; Baseline = $false; Since = $null; Detected = @(); Families = @()
-        Reviewed = @(); Cards = @(); Deferred = 0; Pending = @(); Interrupted = @()
+        Reviewed = @(); Cards = @(); Deferred = 0; Pending = @(); Interrupted = @(); Closed = @()
     }
 
     $lock = Enter-MonitorLock -Path $lockPath
@@ -412,6 +436,10 @@ function Invoke-MonitorRun {
             return $summary
         }
         Write-Host "(info) $($items.Count) work item(s) con cambios desde $(Format-MonitorUtc $since); $($changed.Count) con cambio de contenido en $($summary.Families.Count) familia(s)." -ForegroundColor Cyan
+
+        $allDue = Get-MonitorDueFamilies -State $state -Now $nowUtc -QuietMinutes $QuietMinutes -Max ([int]::MaxValue)
+        $summary.Closed = @(Remove-MonitorClosedFamilies -State $state -Due $allDue.Due -Ado $Ado)
+        if ($summary.Closed.Count -gt 0) { Save-MonitorState -State $state -Path $statePath }
 
         $due = Get-MonitorDueFamilies -State $state -Now $nowUtc -QuietMinutes $QuietMinutes -Max $MaxFamilies
         $summary.Deferred = $due.Deferred

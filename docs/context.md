@@ -93,6 +93,10 @@ Entry point `src/monitor/poll-and-evaluate.ps1 -Project <name>` (Scheduled Task
   area: in the reference project most items of one sprint sat there.
 - **Quiet period.** A family is due when none of its items changed for `quietPeriodMinutes`
   (default 30); a new content change restarts the wait.
+- **Closed families.** Before the per-cycle cap, a due family whose root is in a Completed or
+  Removed state category (from the type definition, so any process works) or no longer exists in
+  ADO leaves the queue without a review or a card; the cycle log says why. Reopening it queues it
+  again only when its content changes. `-WorkItemId` reviews it anyway.
 - **Run guards.** Lock `state/<name>/monitor.lock` (a live owner, checked by PID and start time,
   makes the cycle exit); cap `maxFamiliesPerCycle` (default 3, oldest due first); a failed review
   is recorded, carded once and leaves the queue until the family changes again. Before each

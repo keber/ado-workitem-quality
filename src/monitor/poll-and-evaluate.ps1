@@ -212,6 +212,7 @@ try {
     }
 
     $AcDefaults = @{}
+    $StateCategories = @{}
     $AdoDeps = @{
         QueryChanged = {
             param([datetime]$SinceUtc)
@@ -285,6 +286,28 @@ ORDER BY [System.ChangedDate] ASC
             }
             return $all.ToArray()
         }
+        GetFamilyStatus = {
+            param([int[]]$ItemIds)
+            # errorPolicy omit: a deleted item comes back as null instead of failing the batch.
+            $uri = "$(Get-AdoBaseUrl $AdoSession.Org)/_apis/wit/workitemsbatch?api-version=$($AdoSession.ApiV)"
+            for ($i = 0; $i -lt $ItemIds.Count; $i += 200) {
+                $chunk = @($ItemIds[$i..([Math]::Min($i + 199, $ItemIds.Count - 1))])
+                $body = @{ ids = $chunk; errorPolicy = 'omit'; fields = @('System.State', 'System.WorkItemType', 'System.TeamProject') } | ConvertTo-Json -Depth 5
+                $r = Invoke-AdoRequest -Method POST -Uri $uri -Body $body -ContentType 'application/json' -Headers $AdoSession.Headers
+                foreach ($w in @($r.value)) {
+                    if ($null -eq $w -or -not $w.PSObject.Properties['fields']) { continue }
+                    $type = [string]$w.fields.'System.WorkItemType'; $team = [string]$w.fields.'System.TeamProject'; $st = [string]$w.fields.'System.State'
+                    $key = "$team|$type"
+                    if (-not $StateCategories.ContainsKey($key)) {
+                        $sUri = "$(Get-AdoBaseUrl $AdoSession.Org)/$([uri]::EscapeDataString($team))/_apis/wit/workitemtypes/$([uri]::EscapeDataString($type))/states?api-version=7.1"
+                        $map = @{}
+                        foreach ($d in @((Invoke-AdoGet -Uri $sUri -Headers $AdoSession.Headers).value)) { $map[[string]$d.name] = [string]$d.category }
+                        $StateCategories[$key] = $map
+                    }
+                    [pscustomobject]@{ Id = [int]$w.id; State = $st; Category = $StateCategories[$key][$st] }
+                }
+            }
+        }
     }
 
     #endregion
@@ -303,9 +326,9 @@ ORDER BY [System.ChangedDate] ASC
     $summary = Invoke-MonitorRun -StateDir $EffectiveStateDir -Now $NowUtc -QuietMinutes $Quiet -MaxFamilies $MaxFam `
         -LookbackDays $Lookback -Ado $AdoDeps -Review $ReviewOpts -Card $CardOpts -ExplicitIds $Ids
 
-    Write-Host ("(summary) skipped={0} baseline={1} detected=[{2}] families=[{3}] reviewed=[{4}] deferred={5} pending=[{6}]" -f `
+    Write-Host ("(summary) skipped={0} baseline={1} detected=[{2}] families=[{3}] reviewed=[{4}] deferred={5} pending=[{6}] closed=[{7}]" -f `
             $summary.Skipped, $summary.Baseline, ($summary.Detected -join ','), ($summary.Families -join ','),
-        ($summary.Reviewed -join ','), $summary.Deferred, ($summary.Pending -join ','))
+        ($summary.Reviewed -join ','), $summary.Deferred, ($summary.Pending -join ','), ($summary.Closed -join ','))
 } catch {
     $cycleError = "(error) $(Get-CycleStamp) Ciclo abortado: $($_.Exception.Message)"
     Write-Host $cycleError -ForegroundColor Red

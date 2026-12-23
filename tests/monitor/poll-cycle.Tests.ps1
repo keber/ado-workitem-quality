@@ -26,13 +26,22 @@ BeforeAll {
         # $db: id -> raw work item ({id, fields}). Calls are counted in $calls.
         $db = @{}
         $snap = @{}   # id -> raw work item as of the baseline (GetItemsAsOf); absent = not in scope then
-        $calls = @{ QueryChanged = 0; GetItems = 0; GetItemsIds = New-Object System.Collections.Generic.List[int]; AsOfIds = New-Object System.Collections.Generic.List[int]; AsOfAt = New-Object System.Collections.Generic.List[datetime] }
+        $calls = @{ QueryChanged = 0; GetItems = 0; GetItemsIds = New-Object System.Collections.Generic.List[int]; AsOfIds = New-Object System.Collections.Generic.List[int]; StatusIds = New-Object System.Collections.Generic.List[int]; AsOfAt = New-Object System.Collections.Generic.List[datetime] }
         $acDefault = $script:AcDefault
         $ado = @{
             QueryChanged = { param([datetime]$SinceUtc) $calls.QueryChanged++; @($db.Values) }.GetNewClosure()
             GetItems     = { param([int[]]$Ids) $calls.GetItems++; foreach ($i in $Ids) { $calls.GetItemsIds.Add($i); if ($db.ContainsKey($i)) { $db[$i] } } }.GetNewClosure()
             GetAcDefault = { param([string]$Type) if ($Type -eq 'User Story') { $acDefault } else { $null } }.GetNewClosure()
             GetItemsAsOf = { param([int[]]$Ids, [datetime]$AsOfUtc) $calls.AsOfAt.Add($AsOfUtc); foreach ($i in $Ids) { $calls.AsOfIds.Add($i); if ($snap.ContainsKey($i)) { $snap[$i] } } }.GetNewClosure()
+            # State categories of the Agile process; an unlisted state has no category.
+            GetFamilyStatus = {
+                param([int[]]$Ids)
+                $cat = @{ New = 'Proposed'; Active = 'InProgress'; Resolved = 'Resolved'; Closed = 'Completed'; Removed = 'Removed' }
+                foreach ($i in $Ids) {
+                    $calls.StatusIds.Add($i)
+                    if ($db.ContainsKey($i)) { $st = $db[$i].fields.'System.State'; [pscustomobject]@{ Id = $i; State = $st; Category = $cat[$st] } }
+                }
+            }.GetNewClosure()
         }
         return [pscustomobject]@{ Db = $db; Snap = $snap; Calls = $calls; Ado = $ado }
     }
@@ -344,6 +353,77 @@ Describe 'monitor cycle' {
             $s = Invoke-Cycle $fake $dir $T0
             @($s.Reviewed | Sort-Object) | Should -Be @(100, 200, 300, 400)
             Should -Invoke New-FamilyCard -Times 1 -Exactly -ParameterFilter { $Result.FamilyId -eq 300 -and $Result.Status -eq 'failed' -and $Result.Error -like '*claude not found*' }
+        }
+    }
+
+    Context 'closed families' {
+        It 'does not review a family whose root is <State>, posts no card and forgets it' -ForEach @(@{ State = 'Closed' }, @{ State = 'Removed' }) {
+            $fake = New-FakeAdo; $dir = New-StateDir
+            Set-FakeItem $fake 510 'User Story' 'Terminada' $T0.AddHours(-2) -Description 'd' -State $State
+            Set-FakeItem $fake 511 'Task' 'Tarea' $T0.AddHours(-2) -Description 'd' -Parent 510
+            $s = Invoke-Cycle $fake $dir $T0
+            @($s.Reviewed).Count | Should -Be 0
+            @($s.Closed) | Should -Be @(510)
+            @($s.Pending).Count | Should -Be 0
+            $s2 = Invoke-Cycle $fake $dir $T0.AddMinutes(30)
+            @($s2.Closed).Count | Should -Be 0
+            Should -Invoke Invoke-FamilyReview -Times 0 -Exactly
+            Should -Invoke Send-FamilyCard -Times 0 -Exactly
+            (Read-MonitorState (Join-Path $dir 'monitor-state.json')).pending.Count | Should -Be 0
+        }
+
+        It 'reviews a family whose root is <State>, even with a closed Task' -ForEach @(@{ State = 'New' }, @{ State = 'Active' }, @{ State = 'Resolved' }, @{ State = 'Estado propio' }) {
+            $fake = New-FakeAdo; $dir = New-StateDir
+            Set-FakeItem $fake 510 'User Story' 'Abierta' $T0.AddHours(-2) -Description 'd' -State $State
+            Set-FakeItem $fake 511 'Task' 'Tarea' $T0.AddHours(-2) -Description 'd' -Parent 510 -State 'Closed'
+            @((Invoke-Cycle $fake $dir $T0).Reviewed) | Should -Be @(510)
+        }
+
+        It 'skips a family deleted from ADO while it waited in the queue' {
+            $fake = New-FakeAdo; $dir = New-StateDir
+            Set-FakeItem $fake 510 'User Story' 'Borrada' $T0.AddMinutes(-5) -Description 'd'
+            @((Invoke-Cycle $fake $dir $T0).Pending) | Should -Be @(510)
+            $fake.Db.Remove(510)
+            $s = Invoke-Cycle $fake $dir $T0.AddMinutes(30)
+            @($s.Closed) | Should -Be @(510)
+            Should -Invoke Invoke-FamilyReview -Times 0 -Exactly
+        }
+
+        It 'does not spend the cap on closed families' {
+            $fake = New-FakeAdo; $dir = New-StateDir
+            foreach ($i in 1..3) { Set-FakeItem $fake (520 + $i) 'User Story' "Cerrada $i" $T0.AddMinutes(-120 + $i) -Description "d$i" -State 'Closed' }
+            foreach ($i in 4..5) { Set-FakeItem $fake (520 + $i) 'User Story' "Abierta $i" $T0.AddMinutes(-120 + $i) -Description "d$i" }
+            $s = Invoke-Cycle $fake $dir $T0 -Max 1
+            @($s.Closed | Sort-Object) | Should -Be @(521, 522, 523)
+            @($s.Reviewed) | Should -Be @(524)
+            @($s.Pending) | Should -Be @(525)
+        }
+
+        It 'queues a closed family again when it is reopened and its content changes' {
+            $fake = New-FakeAdo; $dir = New-StateDir
+            Set-FakeItem $fake 510 'User Story' 'Reabierta' $T0.AddHours(-2) -Description 'd' -State 'Closed'
+            Invoke-Cycle $fake $dir $T0 | Out-Null
+            Edit-FakeItem $fake 510 $T0.AddMinutes(1) @{ 'System.State' = 'Active'; 'System.Description' = 'nuevo alcance' }
+            @((Invoke-Cycle $fake $dir $T0.AddMinutes(40)).Reviewed) | Should -Be @(510)
+        }
+
+        It 'reviews a closed family when it is asked for explicitly' {
+            $fake = New-FakeAdo; $dir = New-StateDir
+            Set-FakeItem $fake 510 'User Story' 'Terminada' $T0.AddHours(-2) -Description 'd' -State 'Closed'
+            @((Invoke-Cycle $fake $dir $T0 -Explicit @(510)).Reviewed) | Should -Be @(510)
+        }
+
+        It 'keeps the queue when the state lookup fails, and asks nothing when no family is due' {
+            $fake = New-FakeAdo; $dir = New-StateDir
+            Set-FakeItem $fake 510 'User Story' 'Abierta' $T0.AddMinutes(-5) -Description 'd'
+            Invoke-Cycle $fake $dir $T0 | Out-Null
+            $fake.Calls.StatusIds.Count | Should -Be 0
+            $good = $fake.Ado.GetFamilyStatus
+            $fake.Ado.GetFamilyStatus = { param([int[]]$Ids) throw 'ADO 503' }
+            { Invoke-Cycle $fake $dir $T0.AddMinutes(30) } | Should -Throw '*ADO 503*'
+            Should -Invoke Invoke-FamilyReview -Times 0 -Exactly
+            $fake.Ado.GetFamilyStatus = $good
+            @((Invoke-Cycle $fake $dir $T0.AddMinutes(60)).Reviewed) | Should -Be @(510)
         }
     }
 
