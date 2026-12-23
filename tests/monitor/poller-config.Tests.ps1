@@ -20,6 +20,7 @@ function Invoke-RestMethod {
     [System.IO.File]::AppendAllText($env:FAKE_ADO_LOG, "$Uri $($text -replace '\s+', ' ')`n")
     [System.IO.File]::AppendAllText($env:FAKE_ADO_LOG, "hookVars=$(@(Get-ChildItem Env: | Where-Object { $_.Name -like 'TEAMS_WEBHOOK_URL*' }).Count)`n")
     if ($Uri -like 'https://hooks.invalid/*') {
+        if ($env:FAKE_HOOK_FAIL -eq 'kill' -and $Uri -match 'hooks\.invalid') { [Environment]::Exit(9) }
         if ($env:FAKE_HOOK_FAIL) { throw "hook down: $Uri" }
         return
     }
@@ -279,6 +280,13 @@ Describe 'poll-and-evaluate.ps1 when ADO rejects the access' {
         $env:FAKE_ADO_FAIL = ''
         $r = Invoke-Poller '' -Hooks $Hook -AlertJson $Once -Live
         $r.Exit | Should -Be 0
+        $r.Alert | Should -BeNullOrEmpty
+    }
+
+    It 'clears the count before the reviews, so a cycle killed during one does not keep it' {
+        $env:FAKE_ADO_FAIL = ''; $env:FAKE_ADO_QUIET = ''; $env:FAKE_HOOK_FAIL = 'kill'
+        $r = Invoke-Poller '' -Hooks $Hook -AlertJson $Once -Live
+        $r.Exit | Should -Be 9
         $r.Alert | Should -BeNullOrEmpty
     }
 

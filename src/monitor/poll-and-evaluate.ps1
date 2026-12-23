@@ -189,6 +189,11 @@ try {
         $AccessAlert = @{ StateDir = $EffectiveStateDir; Now = $NowUtc; WebhookUrl = $WebhookUrl }
         if ($DryRun) { $AccessAlert.DryRunDir = Join-Path $EffectiveStateDir 'dry-run-cards' }
     }
+    function Reset-AccessAlert {
+        if (-not $AccessAlert) { return }
+        try { Clear-MonitorAccessFailure -StateDir $AccessAlert.StateDir }
+        catch { Write-Warning "No se pudo borrar el registro de fallos de acceso: $($_.Exception.Message)" }
+    }
     # load.ps1 leaves the variable unset (StrictMode would throw) when it cannot open the session.
     if (-not (Get-Variable -Name AdoSession -ValueOnly -ErrorAction SilentlyContinue)) { throw (Get-MonitorSessionErrorMessage) }
 
@@ -344,6 +349,8 @@ ORDER BY [System.ChangedDate] ASC
                     [pscustomobject]@{ Id = [int]$w.id; State = $st; Category = $StateCategories[$key][$st] }
                 }
             }
+            # Last ADO read before the reviews: a cycle killed during a long one must not keep the count.
+            Reset-AccessAlert
         }
     }
 
@@ -363,10 +370,7 @@ ORDER BY [System.ChangedDate] ASC
     $summary = Invoke-MonitorRun -StateDir $EffectiveStateDir -Now $NowUtc -QuietMinutes $Quiet -MaxFamilies $MaxFam `
         -LookbackDays $Lookback -Ado $AdoDeps -Review $ReviewOpts -Card $CardOpts -ExplicitIds $Ids -MonthlyBudgetUsd $BudgetUsd
 
-    if ($AccessAlert -and -not $summary.Skipped) {
-        try { Clear-MonitorAccessFailure -StateDir $EffectiveStateDir }
-        catch { Write-Warning "No se pudo borrar el registro de fallos de acceso: $($_.Exception.Message)" }
-    }
+    if (-not $summary.Skipped) { Reset-AccessAlert }
 
     $budgetText = ''
     if ($BudgetUsd -gt 0 -and $summary.Budget) {

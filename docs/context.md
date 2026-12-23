@@ -145,7 +145,7 @@ Entry point `src/monitor/poll-and-evaluate.ps1 -Project <name>` (Scheduled Task
   sign-in page instead of JSON, or no usable credential) is counted in
   `state/<name>/access-alert.json`. From the second consecutive one a Teams alert is posted, repeated
   every 24 h while it lasts; a failed post is retried by the next failing cycle. The first cycle that
-  reads ADO deletes the file. Network and other errors neither count nor clear, and neither do
+  completes its ADO reads deletes the file, before any review starts. Network and other errors neither count nor clear, and neither do
   `-WorkItemId` runs or cycles skipped by the lock. The file is separate from the monitor state
   because a failing cycle may not hold the lock.
 - **State.** `state/<name>/monitor-state.json` (schema 1, written through a temp file): cursor,

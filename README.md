@@ -109,8 +109,9 @@ both would post duplicate cards. `register-scheduled-task.ps1` refuses to run wh
 
 ## When the ADO sign-in expires
 
-The monitor cannot show a sign-in window. After two consecutive cycles without access to ADO it
-posts a Teams alert that names the computer, and repeats it every 24 hours while the problem lasts.
+The monitor cannot show a sign-in window. When ADO rejects its access in two consecutive cycles
+it posts a Teams alert that names the computer, and repeats it every 24 hours while the problem
+lasts. Network failures do not trigger the alert.
 Sign in again on that computer, with the Windows user that runs the monitor, from the repo root:
 
 ```powershell
