@@ -2,7 +2,8 @@
   Fake claude CLI for tests/monitor/family-review.Tests.ps1. Never calls the real claude.
   Driven by environment variables set by the test:
     FAKE_CLAUDE_MODE     success | fail | novalidation | badverdict | sleep
-    FAKE_CLAUDE_RECORD   path of a JSON file where args, cwd, stdin, PID and env var NAMES are recorded
+    FAKE_CLAUDE_RECORD   path of a JSON file where args, cwd, stdin, PID, env var NAMES and the
+                         --settings file (path, content, BOM flag) are recorded
     FAKE_CLAUDE_FIXTURE  folder whose files are copied into the family folder (success mode)
     FAKE_CLAUDE_PROJECT  project name;  FAKE_CLAUDE_FAMILY  family id
   Pure ASCII.
@@ -16,6 +17,22 @@ $record = [ordered]@{
     pid   = $PID
     # Names only, never values: the test checks that secrets are not inherited.
     envNames = @(Get-ChildItem Env: | ForEach-Object { $_.Name })
+    # --settings file as seen during the run (the runner deletes it afterwards).
+    settingsPath    = $null
+    settingsExists  = $false
+    settingsHasBom  = $false
+    settingsContent = $null
+}
+$si = [array]::IndexOf(@($args), '--settings')
+if ($si -ge 0 -and ($si + 1) -lt @($args).Count) {
+    $sp = [string]@($args)[$si + 1]
+    $record.settingsPath = $sp
+    if (Test-Path -LiteralPath $sp -PathType Leaf) {
+        $record.settingsExists = $true
+        $bytes = [System.IO.File]::ReadAllBytes($sp)
+        $record.settingsHasBom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
+        $record.settingsContent = [System.Text.Encoding]::UTF8.GetString($bytes)
+    }
 }
 $json = $record | ConvertTo-Json -Depth 5
 [System.IO.File]::WriteAllText($env:FAKE_CLAUDE_RECORD, $json, (New-Object System.Text.UTF8Encoding($false)))

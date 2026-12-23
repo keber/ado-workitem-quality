@@ -31,6 +31,26 @@ BeforeAll {
     function Read-Record([string]$Root) {
         return ([System.IO.File]::ReadAllText((Join-Path $Root 'fake-record.json'), [System.Text.Encoding]::UTF8) | ConvertFrom-Json)
     }
+
+    # Per-test folder for the permissions settings file (Invoke-FamilyReview -SettingsDir).
+    function New-SettingsDir([string]$Root) {
+        $d = Join-Path $Root 'settings-tmp'
+        New-Item -ItemType Directory -Path $d -Force | Out-Null
+        return $d
+    }
+
+    function Get-SettingsFileCount([string]$Dir) {
+        return @(Get-ChildItem -LiteralPath $Dir -Force -ErrorAction Stop).Count
+    }
+
+    # The cmd.exe / launcher command line as logged by Invoke-FamilyReview.
+    function Get-LoggedCommand([string]$LogPath) {
+        $line = @(Get-Content -LiteralPath $LogPath | Where-Object { $_ -like 'command=*' })
+        $line.Count | Should -Be 1
+        return $line[0]
+    }
+
+    $script:ForbiddenCmdSubstrings = @('EncodedCommand', 'ExecutionPolicy', 'Bypass', '-NoProfile')
 }
 
 AfterAll {
@@ -115,8 +135,9 @@ Describe 'Invoke-FamilyReview' {
         Set-Content -LiteralPath (Join-Path $f 'validation.md') -Value 'Veredicto: APPROVED' -Encoding ASCII
         Set-Fake 'success' $root
         $logDir = Join-Path $root 'logs'
+        $settingsDir = New-SettingsDir $root
 
-        $r = Invoke-FamilyReview -RepoRoot $root -Project 'demo' -FamilyId 9001 -ClaudeExe $script:FakePs1 -LogDir $logDir
+        $r = Invoke-FamilyReview -RepoRoot $root -Project 'demo' -FamilyId 9001 -ClaudeExe $script:FakePs1 -LogDir $logDir -SettingsDir $settingsDir
 
         $r.Status | Should -Be 'ok'
         $r.Error | Should -BeNullOrEmpty
@@ -140,16 +161,33 @@ Describe 'Invoke-FamilyReview' {
         $a[[array]::IndexOf($a, '--permission-mode') + 1] | Should -Be 'dontAsk'
         $a[[array]::IndexOf($a, '--output-format') + 1] | Should -Be 'json'
         $a | Should -Contain '--strict-mcp-config'
-        $allowed = $a[[array]::IndexOf($a, '--allowedTools') + 1]
-        $allowed | Should -Match 'Agent'
-        $allowed | Should -Match ([regex]::Escape('Bash(powershell -NoProfile -ExecutionPolicy Bypass -File *)'))
+        $a[[array]::IndexOf($a, '--setting-sources') + 1] | Should -Be 'project'
+        # Permission rules travel in a --settings file, never on the command line (AV heuristics).
+        $a | Should -Not -Contain '--allowedTools'
+        $a | Should -Not -Contain '--disallowedTools'
+        $a | Should -Contain '--settings'
+        $settingsPath = $a[[array]::IndexOf($a, '--settings') + 1]
+        $settingsPath | Should -Be $rec.settingsPath
+        [System.IO.Path]::GetDirectoryName($settingsPath) | Should -Be $settingsDir
+        [System.IO.Path]::GetFileName($settingsPath) | Should -Match '^ado-wiq-review-[0-9a-f]{32}\.json$'
+
+        # The file existed during the run, UTF-8 without BOM, with the exact allow/deny lists.
+        $rec.settingsExists | Should -BeTrue
+        $rec.settingsHasBom | Should -BeFalse
+        $perm = ($rec.settingsContent | ConvertFrom-Json).permissions
+        (@($perm.allow) -join "`n") | Should -BeExactly ($script:FamilyReviewAllowedTools -join "`n")
+        (@($perm.deny) -join "`n") | Should -BeExactly ($script:FamilyReviewDisallowedTools -join "`n")
+        @($perm.allow) | Should -Contain 'Agent'
         # Headless claude on Windows exposes the shell as the PowerShell tool (smoke run 2026-12-03).
-        @($allowed -split ',') | Should -Contain 'PowerShell'
-        $allowed | Should -Match ([regex]::Escape('Write(reviews/**)'))
-        $allowed | Should -Not -Match 'WebFetch'
-        $denied = $a[[array]::IndexOf($a, '--disallowedTools') + 1]
-        $denied | Should -Match 'WebFetch'
-        $denied | Should -Match 'WebSearch'
+        @($perm.allow) | Should -Contain 'PowerShell'
+        @($perm.allow) | Should -Contain 'Write(reviews/**)'
+        @($perm.allow) | Should -Not -Contain 'WebFetch'
+        @($perm.deny) | Should -Contain 'WebFetch'
+        @($perm.deny) | Should -Contain 'WebSearch'
+
+        # Removed after the run.
+        Test-Path -LiteralPath $settingsPath | Should -BeFalse
+        (Get-SettingsFileCount $settingsDir) | Should -Be 0
 
         # Prompt arrives on stdin and carries the non-interactive and no-side-effect rules.
         $rec.stdin | Should -Match "project 'demo' and work item 9001"
@@ -209,19 +247,52 @@ Describe 'Invoke-FamilyReview' {
     }
 
     It 'denies rg preprocessors in the tool rules' {
-        $a = @(Get-FamilyReviewClaudeArgs)
-        $denied = $a[[array]::IndexOf($a, '--disallowedTools') + 1]
-        $denied | Should -Match ([regex]::Escape('Bash(rg *--pre*)'))
+        $perm = (ConvertTo-FamilyReviewSettingsJson | ConvertFrom-Json).permissions
+        @($perm.deny) | Should -Contain 'Bash(rg *--pre*)'
     }
 
-    It 'fails on a non-zero exit code' {
+    It 'builds the claude args with --settings and no tool lists on the command line' {
+        $a = @(Get-FamilyReviewClaudeArgs -SettingsPath 'C:\tmp\s.json')
+        $a | Should -Contain '-p'
+        $a[[array]::IndexOf($a, '--output-format') + 1] | Should -Be 'json'
+        $a[[array]::IndexOf($a, '--permission-mode') + 1] | Should -Be 'dontAsk'
+        $a | Should -Contain '--strict-mcp-config'
+        $a[[array]::IndexOf($a, '--setting-sources') + 1] | Should -Be 'project'
+        $a[[array]::IndexOf($a, '--settings') + 1] | Should -Be 'C:\tmp\s.json'
+        $a | Should -Not -Contain '--allowedTools'
+        $a | Should -Not -Contain '--disallowedTools'
+        $joined = $a -join ' '
+        foreach ($s in $script:ForbiddenCmdSubstrings) { $joined | Should -Not -Match ([regex]::Escape($s)) }
+    }
+
+    It 'serializes the settings JSON with the exact allow and deny lists' {
+        $j = ConvertTo-FamilyReviewSettingsJson
+        $o = $j | ConvertFrom-Json
+        @($o.PSObject.Properties.Name) | Should -Be @('permissions')
+        (@($o.permissions.allow) -join "`n") | Should -BeExactly ($script:FamilyReviewAllowedTools -join "`n")
+        (@($o.permissions.deny) -join "`n") | Should -BeExactly ($script:FamilyReviewDisallowedTools -join "`n")
+    }
+
+    It 'fails on a non-zero exit code and removes the settings file' {
         $root = New-TestRepo
         Set-Fake 'fail' $root
-        $r = Invoke-FamilyReview -RepoRoot $root -Project 'demo' -FamilyId 9001 -ClaudeExe $script:FakePs1 -LogDir (Join-Path $root 'logs')
+        $settingsDir = New-SettingsDir $root
+        $r = Invoke-FamilyReview -RepoRoot $root -Project 'demo' -FamilyId 9001 -ClaudeExe $script:FakePs1 -LogDir (Join-Path $root 'logs') -SettingsDir $settingsDir
         $r.Status | Should -Be 'failed'
         $r.Error | Should -Match 'exited with code 3'
         $r.Verdict | Should -BeNullOrEmpty
         (Get-Content -LiteralPath $r.LogPath -Raw) | Should -Match 'fake failure'
+        (Read-Record $root).settingsExists | Should -BeTrue
+        (Get-SettingsFileCount $settingsDir) | Should -Be 0
+    }
+
+    It 'fails without launching claude when the settings file cannot be written' {
+        $root = New-TestRepo
+        Set-Fake 'success' $root
+        $r = Invoke-FamilyReview -RepoRoot $root -Project 'demo' -FamilyId 9001 -ClaudeExe $script:FakePs1 -LogDir (Join-Path $root 'logs') -SettingsDir (Join-Path $root 'no-such-dir')
+        $r.Status | Should -Be 'failed'
+        $r.Error | Should -Match 'permissions settings'
+        Test-Path (Join-Path $root 'fake-record.json') | Should -BeFalse
     }
 
     It 'fails when the run exits 0 without validation.md' {
@@ -244,31 +315,52 @@ Describe 'Invoke-FamilyReview' {
     It 'works through a .cmd launcher (npm shim path) with cwd = RepoRoot' {
         $root = New-TestRepo
         Set-Fake 'success' $root
-        $r = Invoke-FamilyReview -RepoRoot $root -Project 'demo' -FamilyId 9001 -ClaudeExe $script:FakeCmd -LogDir (Join-Path $root 'logs')
+        $settingsDir = New-SettingsDir $root
+        $r = Invoke-FamilyReview -RepoRoot $root -Project 'demo' -FamilyId 9001 -ClaudeExe $script:FakeCmd -LogDir (Join-Path $root 'logs') -SettingsDir $settingsDir
         $r.Status | Should -Be 'ok'
         $rec = Read-Record $root
         $rec.cwd | Should -Be $root
-        $allowed = @($rec.args)[[array]::IndexOf(@($rec.args), '--allowedTools') + 1]
-        $allowed | Should -Match ([regex]::Escape('Bash(rg *)'))
+        $rec.settingsExists | Should -BeTrue
+        @(($rec.settingsContent | ConvertFrom-Json).permissions.allow) | Should -Contain 'Bash(rg *)'
+        (Get-SettingsFileCount $settingsDir) | Should -Be 0
     }
 
-    It 'kills the process tree and fails on timeout' {
+    It 'keeps AV-trigger strings off the cmd.exe command line' {
+        $root = New-TestRepo
+        Set-Fake 'success' $root
+        $r = Invoke-FamilyReview -RepoRoot $root -Project 'demo' -FamilyId 9001 -ClaudeExe $script:FakeCmd -LogDir (Join-Path $root 'logs') -SettingsDir (New-SettingsDir $root)
+        $r.Status | Should -Be 'ok'
+        $cmd = Get-LoggedCommand $r.LogPath
+        $cmd | Should -Match 'cmd\.exe /d /s /c '
+        $cmd | Should -Match ' --settings '
+        foreach ($s in $script:ForbiddenCmdSubstrings) { $cmd | Should -Not -Match ([regex]::Escape($s)) }
+        foreach ($s in '--allowedTools', '--disallowedTools', 'Bash(', 'PowerShell') { $cmd | Should -Not -Match ([regex]::Escape($s)) }
+    }
+
+    It 'kills the process tree, fails on timeout and removes the settings file' {
         $root = New-TestRepo
         Set-Fake 'sleep' $root
+        $settingsDir = New-SettingsDir $root
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
-        $r = Invoke-FamilyReview -RepoRoot $root -Project 'demo' -FamilyId 9001 -ClaudeExe $script:FakeCmd -TimeoutSeconds 3 -LogDir (Join-Path $root 'logs')
+        $r = Invoke-FamilyReview -RepoRoot $root -Project 'demo' -FamilyId 9001 -ClaudeExe $script:FakeCmd -TimeoutSeconds 3 -LogDir (Join-Path $root 'logs') -SettingsDir $settingsDir
         $sw.Stop()
         $r.Status | Should -Be 'failed'
         $r.Error | Should -Match 'Timeout'
         $sw.Elapsed.TotalSeconds | Should -BeLessThan 45
         $rec = Read-Record $root
         Get-Process -Id ([int]$rec.pid) -ErrorAction SilentlyContinue | Should -BeNullOrEmpty
+        $rec.settingsExists | Should -BeTrue
+        (Get-SettingsFileCount $settingsDir) | Should -Be 0
     }
 
-    It 'fails cleanly when the claude executable does not exist' {
+    It 'fails cleanly when the claude executable does not exist and removes the settings file' {
         $root = New-TestRepo
-        $r = Invoke-FamilyReview -RepoRoot $root -Project 'demo' -FamilyId 9001 -ClaudeExe 'no-such-claude-xyz' -LogDir (Join-Path $root 'logs')
+        $settingsDir = New-SettingsDir $root
+        $r = Invoke-FamilyReview -RepoRoot $root -Project 'demo' -FamilyId 9001 -ClaudeExe 'no-such-claude-xyz' -LogDir (Join-Path $root 'logs') -SettingsDir $settingsDir
         $r.Status | Should -Be 'failed'
         $r.Error | Should -Match 'not found'
+        # The file was written before the launch attempt, then removed.
+        (Get-Content -LiteralPath $r.LogPath -Raw) | Should -Match ('settingsPath=' + [regex]::Escape($settingsDir))
+        (Get-SettingsFileCount $settingsDir) | Should -Be 0
     }
 }

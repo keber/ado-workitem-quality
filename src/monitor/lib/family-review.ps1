@@ -19,7 +19,8 @@
 # scripts load config.ps1, so a prompt-injected model could still run arbitrary PowerShell with
 # the ADO credentials. The real mitigation is running the monitor under a read-only ADO identity
 # (roadmap, After v1). --setting-sources project keeps user/local allow rules and defaultMode from
-# widening this list.
+# widening this list. Both lists reach claude through a temp --settings file, never the command
+# line (see ConvertTo-FamilyReviewSettingsJson).
 # Shell tool on Windows (smoke run 2026-12-03): headless claude -p exposes the shell as the
 # 'PowerShell' tool, not 'Bash'. Pattern rules such as PowerShell(powershell -File *),
 # PowerShell(powershell *) and PowerShell(powershell:*) were all denied in dontAsk mode even for
@@ -214,16 +215,49 @@ function ConvertTo-CommandLineArg {
     return $sb.ToString()
 }
 
+function ConvertTo-FamilyReviewSettingsJson {
+    # Claude settings JSON carrying the permission rules: { "permissions": { "allow", "deny" } }.
+    # The rules travel in a file and NOT as --allowedTools/--disallowedTools because strings such
+    # as 'Bash(powershell -EncodedCommand *)' on a cmd.exe command line trip endpoint AV heuristics
+    # (false positive). Smoke run 2026-12-21 (claude 2.1.335): --settings
+    # permissions are honored together with --setting-sources project.
+    $settings = [ordered]@{
+        permissions = [ordered]@{
+            allow = [object[]]@($script:FamilyReviewAllowedTools)
+            deny  = [object[]]@($script:FamilyReviewDisallowedTools)
+        }
+    }
+    return ($settings | ConvertTo-Json -Depth 5)
+}
+
+function New-FamilyReviewSettingsFile {
+    # Writes the settings JSON (UTF-8, no BOM) to a new uniquely named file in $Directory and
+    # returns its path. Outside the repo on purpose: the reviewed model may write to reviews/**.
+    param([Parameter(Mandatory)][string]$Directory)
+    $path = Join-Path $Directory ('ado-wiq-review-{0}.json' -f [guid]::NewGuid().ToString('N'))
+    $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes((ConvertTo-FamilyReviewSettingsJson))
+    try {
+        # CreateNew: never overwrite or follow a pre-existing file at that path.
+        $fs = New-Object System.IO.FileStream($path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
+        try { $fs.Write($bytes, 0, $bytes.Length) } finally { $fs.Dispose() }
+    } catch {
+        throw "Could not write the permissions settings file '$path': $($_.Exception.Message)"
+    }
+    return $path
+}
+
 function Get-FamilyReviewClaudeArgs {
-    # Flags for the headless run (prompt goes on stdin).
+    # Flags for the headless run (prompt goes on stdin). Permission rules come from $SettingsPath
+    # (see ConvertTo-FamilyReviewSettingsJson); --setting-sources project still excludes user and
+    # local settings, while the --settings file is loaded as flag settings.
+    param([Parameter(Mandatory)][string]$SettingsPath)
     return @(
         '-p',
         '--output-format', 'json',
         '--permission-mode', 'dontAsk',
         '--strict-mcp-config',
         '--setting-sources', 'project',
-        '--allowedTools', ($script:FamilyReviewAllowedTools -join ','),
-        '--disallowedTools', ($script:FamilyReviewDisallowedTools -join ',')
+        '--settings', $SettingsPath
     )
 }
 
@@ -250,7 +284,10 @@ function Invoke-FamilyReview {
         # Optional: invoked as & $OnStarted <childPid> <childStartUtc> right after the claude
         # process starts, so the caller can record it and kill an orphan after a killed cycle.
         # A failing callback is logged and never stops the review.
-        [scriptblock]$OnStarted
+        [scriptblock]$OnStarted,
+        # Folder for the per-run permissions settings file (deleted after the run). Must exist.
+        # Defaults to the user temp dir; tests point it at TestDrive.
+        [string]$SettingsDir = [System.IO.Path]::GetTempPath()
     )
 
     $result = [pscustomobject]@{
@@ -312,9 +349,19 @@ function Invoke-FamilyReview {
     $exitCode = $null
     $stdout = ''
     $stderr = ''
+    $settingsPath = $null
     try {
+        try {
+            $settingsPath = New-FamilyReviewSettingsFile -Directory $SettingsDir
+        } catch {
+            $result.Error = $_.Exception.Message
+            Add-Log $result.Error
+            & $writeLog
+            return $result
+        }
+        Add-Log "settingsPath=$settingsPath"
         $launcher = Resolve-FamilyReviewLauncher -ClaudeExe $ClaudeExe
-        $claudeArgs = @(Get-FamilyReviewClaudeArgs)
+        $claudeArgs = @(Get-FamilyReviewClaudeArgs -SettingsPath $settingsPath)
         $allArgs = @($launcher.PrefixArgs) + $claudeArgs
         $argLine = (@($allArgs | ForEach-Object { ConvertTo-CommandLineArg $_ }) -join ' ')
 
@@ -387,6 +434,18 @@ function Invoke-FamilyReview {
         return $result
     } finally {
         if ($proc) { $proc.Dispose() }
+        # Best-effort removal on every path (success, non-zero exit, timeout, launch failure).
+        # A failure is logged, never thrown: the file holds no secrets, only the permission rules.
+        if ($settingsPath) {
+            try {
+                if (Test-Path -LiteralPath $settingsPath -PathType Leaf) {
+                    Remove-Item -LiteralPath $settingsPath -Force -ErrorAction Stop
+                }
+            } catch {
+                Add-Log "settingsCleanupFailed=$($_.Exception.Message)"
+                & $writeLog
+            }
+        }
     }
 
     Add-Log "exitCode=$exitCode timedOut=$timedOut endUtc=$((Get-Date).ToUniversalTime().ToString('o'))"
