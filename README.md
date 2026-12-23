@@ -72,13 +72,16 @@ ignores `projects/*` except `projects/example/`, plus `reviews/`, `config.ps1`, 
      template, because every ID must exist in your organization or the cycle aborts.
    - `"monthlyBudgetUsd": 100`: no review starts once the reviews of the UTC month cost this much;
      one Teams notice is posted and the waiting families are reviewed next month or when the
-     value is raised. The last review can overshoot it. Without the key there is no limit.
+     value is raised. The last review can overshoot it. Without the key there is no limit. The
+     template sets it to 100: adjust it to your project.
    - `"teamsWebhookEnvVar": "TEAMS_WEBHOOK_URL_CONTOSO"`: the project posts to its own Teams channel.
      The value is the name of a variable set in `config.ps1`, never the URL; it must be
-     `TEAMS_WEBHOOK_URL` or start with `TEAMS_WEBHOOK_URL_`. If that variable is not set the cycle
+     `TEAMS_WEBHOOK_URL`, or `TEAMS_WEBHOOK_URL_` followed only by uppercase letters, digits or
+     underscores. If that variable is not set the cycle
      aborts; it never falls back to `TEAMS_WEBHOOK_URL`, which is used only without the key. Not in
-     the template for the same reason. Check it with `test-teams-webhook.ps1 -Project <name>`
-     (posts a real message).
+     the template for the same reason. Check it from the repo root, in one
+     PowerShell session (posts a real message): `. ./config.ps1`, then
+     `./src/monitor/test-teams-webhook.ps1 -Project <name>`.
 3. Optional, project context: copy `projects/<name>/local.example.json` to
    `projects/<name>/local.json` and set `contextManifest` to the absolute path of
    `<project repo>/.ado-quality/context.json`. The manifest format and its safety rules are in
