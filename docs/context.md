@@ -78,7 +78,8 @@ the text below keeps the original diagnosis.
 
 Entry point `src/monitor/poll-and-evaluate.ps1 -Project <name>` (Scheduled Task
 `ADO-Quality-<name>`); logic in `src/monitor/lib/` (`detection.ps1`, `monitor-cycle.ps1`,
-`family-review.ps1`, `family-card.ps1`); tests in `tests/monitor/`.
+`family-review.ps1`, `family-card.ps1`, `teams-webhook.ps1`, `access-alert.ps1`); tests in
+`tests/monitor/`.
 
 - **Scope.** `projects/<name>/config.json` may set `adoProject` (and `adoOrg`, only together with
   it); they win over `config.ps1` for the poller and for `wi-reader`. An `areaPath` outside that
@@ -140,6 +141,13 @@ Entry point `src/monitor/poll-and-evaluate.ps1 -Project <name>` (Scheduled Task
   be named and all webhook variables can be stripped from dry runs and from the headless review.
   Every card uses the webhook in force when it is sent: a pending card retried after the key
   changed goes to the new channel.
+- **Access alert.** A regular cycle that aborts because ADO rejects the access (401, 403, the
+  sign-in page instead of JSON, or no usable credential) is counted in
+  `state/<name>/access-alert.json`. From the second consecutive one a Teams alert is posted, repeated
+  every 24 h while it lasts; a failed post is retried by the next failing cycle. The first cycle that
+  reads ADO deletes the file. Network and other errors neither count nor clear, and neither do
+  `-WorkItemId` runs or cycles skipped by the lock. The file is separate from the monitor state
+  because a failing cycle may not hold the lock.
 - **State.** `state/<name>/monitor-state.json` (schema 1, written through a temp file): cursor,
   per item hash, pending families, last run per family, pending cards, in-progress marker,
   `spend` per month, delivered budget notices, `baselineAt`. First run with only a legacy `cursor.json`: records baseline hashes, queues
@@ -425,14 +433,15 @@ the roadmap under "After v1". Each entry says what the QA approver checks by han
    (`cardError`) in the state file and logged in the cycle log.
    Check by hand: read every failure card and rerun that family by hand if its review is needed;
    after a Teams outage, look for `cardError` in `state/<name>/monitor-state.json`.
-8. **The monitor stops silently when the sign-in expires.** It reads ADO with the Entra ID session
+8. **The monitor stops when the sign-in expires, and some stops are silent.** It reads ADO with the Entra ID session
    kept by Git Credential Manager. When that session needs an interactive sign-in, the task cannot
    show it, falls back to the PAT, and a conditional access policy may reject the PAT (403,
-   `VS403463`). Every cycle then aborts and nobody is notified. No change is lost: the first cycle
-   after signing in resumes from the last cursor.
-   Check by hand: if no card arrives for a day or two, look for `Ciclo abortado` in
-   `state/<name>/logs/cycle-<date>.log`, then sign in to Azure DevOps again through Git Credential
-   Manager.
+   `VS403463`). Every cycle then aborts; a Teams alert is posted from the second one in a row (see
+   "Access alert" above). No change is lost: the first cycle after signing in resumes from the last
+   cursor. Still silent: the machine is off, the task is disabled, the Teams webhook itself fails, or
+   the cycles abort for another reason (network, malformed config).
+   Check by hand: on an alert, sign in again on the computer it names (command in the README). If no
+   card arrives for a day or two, look for `Ciclo abortado` in `state/<name>/logs/cycle-<date>.log`.
 9. **The monthly budget is opt-in and can be overshot.** Each full family review costs several US
    dollars and a family edited several times is reviewed several times. Without `monthlyBudgetUsd`
    nothing caps the total. With it, the check runs before each review, so the last one can exceed

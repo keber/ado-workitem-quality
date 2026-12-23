@@ -115,6 +115,25 @@ Describe 'New-BudgetCard' {
     }
 }
 
+Describe 'New-AccessAlertCard' {
+    It 'states project, machine, start, failed cycles, reason and how to sign in again' {
+        $card = New-AccessAlertCard -ProjectName 'demo' -Machine 'PC-01' -Org 'contoso' -Since ([datetime]::new(2026, 12, 10, 11, 5, 0, [System.DateTimeKind]::Utc)) -Failures 4 -Reason 'HTTP 403 (VS403463)'
+        $card.type | Should -Be 'message'
+        $card.attachments[0].content.version | Should -Be '1.4'
+        $text = Get-BodyText $card
+        $text | Should -Match 'demo'
+        $text | Should -Match 'PC-01'
+        $text | Should -Match '2026-12-10 11:05 UTC'
+        $text | Should -Match 'Ciclos fallidos seguidos: 4'
+        $text | Should -Match ([regex]::Escape('HTTP 403 (VS403463)'))
+        $text | Should -Match ([regex]::Escape((U 'Es posible que la sesi\u00f3n haya vencido o que el acceso haya sido rechazado')))
+        $text | Should -Match ([regex]::Escape(". ./src/lib/ado-powershell/scripts/ado-base.ps1; Get-AdoGcmToken -Org 'contoso' -AllowInteractive -TimeoutSec 300 | Out-Null"))
+        $text | Should -Match 'ADO_PAT'
+        $text | Should -Not -Match ([regex]::Escape('\u00'))
+        $text | Should -Not -Match 'https?://'
+    }
+}
+
 Describe 'Send-FamilyCard' {
     BeforeEach {
         Mock Invoke-RestMethod { }

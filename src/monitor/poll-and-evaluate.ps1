@@ -55,6 +55,7 @@
   Optional config keys without a parameter: rootWorkItemIds (only descendants of those items),
   monthlyBudgetUsd (spending limit per UTC month) and teamsWebhookEnvVar (name of the variable
   with the Teams webhook of the project). See docs/context.md, "Monitor (v1)".
+  When ADO rejects the access in two consecutive cycles, a Teams alert is posted (lib/access-alert.ps1).
   WARNING: without -DryRun this posts real cards to a live Teams channel and runs headless
   reviews. If another monitor already covers the same scope, do not run it in polling mode.
 #>
@@ -119,6 +120,7 @@ function Get-CycleStamp { return [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:s
 $CycleLogDir = Join-Path $EffectiveStateDir 'logs'
 $CycleLogPath = Join-Path $CycleLogDir ('cycle-{0}.log' -f [datetime]::UtcNow.ToString('yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture))
 $TranscriptOn = $false
+$AccessAlert = $null
 try {
     New-Item -ItemType Directory -Path $CycleLogDir -Force | Out-Null
     Start-Transcript -LiteralPath $CycleLogPath -Append | Out-Null
@@ -156,6 +158,7 @@ try {
     . (Join-Path $PSScriptRoot 'lib/detection.ps1')
     . (Join-Path $PSScriptRoot 'lib/monitor-cycle.ps1')
     . (Join-Path $PSScriptRoot 'lib/teams-webhook.ps1')
+    . (Join-Path $PSScriptRoot 'lib/access-alert.ps1')
     foreach ($lib in 'lib/family-review.ps1', 'lib/family-card.ps1') {
         $libPath = Join-Path $PSScriptRoot $lib
         if (Test-Path -LiteralPath $libPath) {
@@ -167,9 +170,6 @@ try {
         }
     }
 
-    if (-not $AdoSession) {
-        throw "ADO session could not be initialised. Check ADO_ORG/ADO_PROJECT/ADO_PAT in config.ps1."
-    }
     # -Encoding UTF8: PS 5.1 reads BOM-less files as Windows-1252 (gotcha 8).
     $Config = Get-Content -Raw -Encoding UTF8 $ConfigPath | ConvertFrom-Json
 
@@ -181,6 +181,16 @@ try {
     } else {
         $WebhookUrl = Resolve-MonitorWebhookUrl -VarName $WebhookVar
     }
+
+    if (-not $env:ADO_ORG -or -not $env:ADO_PROJECT) { throw 'ADO_ORG or ADO_PROJECT is not set. Check config.ps1.' }
+    # From here on an access failure can be alerted. Only regular cycles count: whoever runs
+    # -WorkItemId sees the error.
+    if ($Ids.Count -eq 0) {
+        $AccessAlert = @{ StateDir = $EffectiveStateDir; Now = $NowUtc; WebhookUrl = $WebhookUrl }
+        if ($DryRun) { $AccessAlert.DryRunDir = Join-Path $EffectiveStateDir 'dry-run-cards' }
+    }
+    # load.ps1 leaves the variable unset (StrictMode would throw) when it cannot open the session.
+    if (-not (Get-Variable -Name AdoSession -ValueOnly -ErrorAction SilentlyContinue)) { throw (Get-MonitorSessionErrorMessage) }
 
     function Get-ConfigValue([string]$Name, $Default) {
         $p = $Config.PSObject.Properties[$Name]
@@ -353,6 +363,11 @@ ORDER BY [System.ChangedDate] ASC
     $summary = Invoke-MonitorRun -StateDir $EffectiveStateDir -Now $NowUtc -QuietMinutes $Quiet -MaxFamilies $MaxFam `
         -LookbackDays $Lookback -Ado $AdoDeps -Review $ReviewOpts -Card $CardOpts -ExplicitIds $Ids -MonthlyBudgetUsd $BudgetUsd
 
+    if ($AccessAlert -and -not $summary.Skipped) {
+        try { Clear-MonitorAccessFailure -StateDir $EffectiveStateDir }
+        catch { Write-Warning "No se pudo borrar el registro de fallos de acceso: $($_.Exception.Message)" }
+    }
+
     $budgetText = ''
     if ($BudgetUsd -gt 0 -and $summary.Budget) {
         $budgetText = ' budget={0}/{1} month={2} waiting={3}' -f (Format-MonitorUsd $summary.Budget.SpentUsd), (Format-MonitorUsd $BudgetUsd), $summary.Budget.Month, $summary.Budget.Waiting
@@ -362,12 +377,32 @@ ORDER BY [System.ChangedDate] ASC
             $summary.Skipped, $summary.Baseline, ($summary.Detected -join ','), ($summary.Families -join ','),
         ($summary.Reviewed -join ','), $summary.Deferred, ($summary.Pending -join ','), ($summary.Closed -join ',')) + $budgetText)
 } catch {
-    $cycleError = "(error) $(Get-CycleStamp) Ciclo abortado: $($_.Exception.Message)"
+    $cycleFailure = $_
+    $cycleError = "(error) $(Get-CycleStamp) Ciclo abortado: $($cycleFailure.Exception.Message)"
     Write-Host $cycleError -ForegroundColor Red
     if (-not $TranscriptOn) {
         try { [System.IO.File]::AppendAllText($CycleLogPath, $cycleError + "`r`n", [System.Text.UTF8Encoding]::new($false)) } catch { }
     }
-    throw
+    # Best effort: nothing here may hide the original error.
+    if ($AccessAlert) {
+        try {
+            $failureText = [string]$cycleFailure.Exception.Message
+            if (Test-MonitorAccessFailure -Message $failureText) {
+                Register-MonitorAccessFailure -StateDir $AccessAlert.StateDir -Now $AccessAlert.Now -Send {
+                    param($Info)
+                    $sp = @{ WebhookUrl = $AccessAlert.WebhookUrl }
+                    if ($AccessAlert.ContainsKey('DryRunDir')) { $sp.DryRunDir = $AccessAlert.DryRunDir }
+                    $sp.Card = New-AccessAlertCard -ProjectName $ProjectName -Machine ([Environment]::MachineName) -Org $env:ADO_ORG `
+                        -Since $Info.Since -Failures $Info.Failures -Reason (Get-MonitorAccessFailureReason -Message $failureText)
+                    Send-FamilyCard @sp | Out-Null
+                    Write-Host "(info) Aviso de acceso a ADO generado ($($Info.Failures) ciclos fallidos seguidos)." -ForegroundColor Yellow
+                }
+            }
+        } catch {
+            Write-Warning "Aviso de acceso a ADO no enviado (se reintenta en el proximo ciclo): $($_.Exception.Message)" -WarningAction Continue
+        }
+    }
+    throw $cycleFailure
 } finally {
     if ($TranscriptOn) { try { Stop-Transcript | Out-Null } catch { } }
 }

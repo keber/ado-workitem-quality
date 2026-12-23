@@ -95,13 +95,15 @@ v1 is tagged.
 
 ## Built after v1
 
-All are optional keys of `projects/<name>/config.json`; see "Monitor (v1)" in
+The first three are optional keys of `projects/<name>/config.json`; see "Monitor (v1)" in
 [context.md](context.md).
 
 - `rootWorkItemIds`: limit a monitored project to the descendants of one or more Epics or Features,
   for products that share an ADO project and area.
 - `monthlyBudgetUsd`: spending limit per project and month, with a Teams notice when it is reached.
 - `teamsWebhookEnvVar`: Teams channel per project, by the name of the variable with its webhook.
+- Access alert: Teams notice when ADO rejects the access of the monitor in two consecutive cycles (a
+  monitor once failed silently that way for days). Always on, no key.
 
 ## After v1 (not designed, not scheduled)
 
@@ -109,7 +111,6 @@ All are optional keys of `projects/<name>/config.json`; see "Monitor (v1)" in
   a vault.
 - QA approval flow: approval state per proposal, corrections logged for rubric tuning.
 - Deliver approved proposals to work item creators (e-mail or chat).
-- Teams alert when ADO answers 401/403 (a monitor once failed silently that way for days).
 - Monitor triggers the Feature-level check.
 - Pipeline quality: proposer self-check for pending scope (rule 9), cross-reference gate coverage
   of references without an item ID, exit code 2 for wrong parameter names in

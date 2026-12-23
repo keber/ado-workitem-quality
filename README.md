@@ -107,6 +107,19 @@ The monitor scripts post real cards to Teams and register a Scheduled Task. If a
 both would post duplicate cards. `register-scheduled-task.ps1` refuses to run while an
 `ADO-Monitor-*` task exists unless `-AllowAlongsideLegacy` is passed.
 
+## When the ADO sign-in expires
+
+The monitor cannot show a sign-in window. After two consecutive cycles without access to ADO it
+posts a Teams alert that names the computer, and repeats it every 24 hours while the problem lasts.
+Sign in again on that computer, with the Windows user that runs the monitor, from the repo root:
+
+```powershell
+. ./src/lib/ado-powershell/scripts/ado-base.ps1; Get-AdoGcmToken -Org '<org>' -AllowInteractive -TimeoutSec 300 | Out-Null
+```
+
+If the monitor uses a PAT, renew `ADO_PAT` in `config.ps1` instead. No change is lost: the next cycle
+with access resumes from the last one.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).

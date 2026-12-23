@@ -1,6 +1,6 @@
 <#
   Pester 5 tests of the wiring of poll-and-evaluate.ps1 (rootWorkItemIds, monthlyBudgetUsd,
-  teamsWebhookEnvVar): child processes against a fake ADO. Live runs post to the fake too, and
+  teamsWebhookEnvVar) and of its sign-in alert: child processes against a fake ADO. Live runs post to the fake too, and
   their PATH has no claude, so a review can only end as a failure card. The test config.ps1 defines Invoke-RestMethod, so no
   request leaves the machine; ADO_AUTH_MODE=Pat keeps Git Credential Manager out. Pure ASCII.
 #>
@@ -19,6 +19,17 @@ function Invoke-RestMethod {
     $text = if ($Body) { [System.Text.Encoding]::UTF8.GetString($Body) } else { '' }
     [System.IO.File]::AppendAllText($env:FAKE_ADO_LOG, "$Uri $($text -replace '\s+', ' ')`n")
     [System.IO.File]::AppendAllText($env:FAKE_ADO_LOG, "hookVars=$(@(Get-ChildItem Env: | Where-Object { $_.Name -like 'TEAMS_WEBHOOK_URL*' }).Count)`n")
+    if ($Uri -like 'https://hooks.invalid/*') {
+        if ($env:FAKE_HOOK_FAIL) { throw "hook down: $Uri" }
+        return
+    }
+    if ($env:FAKE_ADO_FAIL -match '^\d+$') {
+        $e = New-Object System.Exception "The remote server returned an error: ($env:FAKE_ADO_FAIL)."
+        $e | Add-Member -NotePropertyName Response -NotePropertyValue ([pscustomobject]@{ StatusCode = [int]$env:FAKE_ADO_FAIL; Headers = @{ 'X-TFS-ServiceError' = 'VS403463%3A%20policy' } })
+        throw $e
+    }
+    if ($env:FAKE_ADO_FAIL -eq 'html') { return '<html>Sign in</html>' }
+    if ($env:FAKE_ADO_FAIL -eq 'dns') { throw "The remote name could not be resolved: 'dev.azure.com'" }
     $types = @{ 1001 = 'Epic'; 1010 = 'Feature'; 1100 = 'User Story'; 1101 = 'Task'; 5000 = 'User Story' }
     $parents = @{ 1010 = 1001; 1100 = 1010; 1101 = 1100 }
     if ($Uri -match '/wiql') {
@@ -42,14 +53,19 @@ function Invoke-RestMethod {
     if ($Uri -match '/states') { return ('{"value":[{"name":"New","category":"Proposed"}]}' | ConvertFrom-Json) }
     return ('{"value":[]}' | ConvertFrom-Json)
 }
+# No real wait between the retries of a failing request.
+if ($env:FAKE_ADO_FAIL) { function Start-Sleep { param($Seconds) } }
 '@
 
-    function Invoke-Poller([string]$ExtraJson, [string[]]$More = @(), [string]$Hooks = '', [string]$StateJson = '', [switch]$Live) {
+    function Invoke-Poller([string]$ExtraJson, [string[]]$More = @(), [string]$Hooks = '', [string]$StateJson = '', [string]$AlertJson = '', [string]$LockJson = '', [switch]$Live) {
         $root = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path (Join-Path $root 'projects\demo') -Force | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $root 'config.ps1'), $script:FakeConfigPs1 + "`n" + $Hooks)
         New-Item -ItemType Directory -Path (Join-Path $root 'st') -Force | Out-Null
         if ($StateJson) { [System.IO.File]::WriteAllText((Join-Path $root 'st\monitor-state.json'), $StateJson) }
+        $alertPath = Join-Path $root 'st\access-alert.json'
+        if ($AlertJson) { [System.IO.File]::WriteAllText($alertPath, $AlertJson) }
+        if ($LockJson) { [System.IO.File]::WriteAllText((Join-Path $root 'st\monitor.lock'), $LockJson) }
         [System.IO.File]::WriteAllText((Join-Path $root 'projects\demo\config.json'),
             '{ "areaPath": "contoso-platform", "workItemTypes": ["User Story", "Task"]' + $ExtraJson + ' }')
         $env:FAKE_ADO_LOG = Join-Path $root 'ado.log'
@@ -61,11 +77,12 @@ function Invoke-RestMethod {
             $out = & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script:Poller -Project demo @mode -StateDir (Join-Path $root 'st') `
                 -ConfigRoot $root -Now '2026-12-10T12:00:00Z' @More 2>&1 | Out-String -Width 400
         } finally { $env:PATH = $path }
-        return [pscustomobject]@{ Exit = $LASTEXITCODE; Out = $out; Requests = @([System.IO.File]::ReadAllLines($env:FAKE_ADO_LOG)) }
+        return [pscustomobject]@{ Exit = $LASTEXITCODE; Out = $out; Requests = @([System.IO.File]::ReadAllLines($env:FAKE_ADO_LOG))
+            Alert = $(if (Test-Path $alertPath) { [System.IO.File]::ReadAllText($alertPath) | ConvertFrom-Json }); Root = $root }
     }
 }
 
-AfterAll { Remove-Item Env:\FAKE_ADO_LOG, Env:\FAKE_ADO_QUIET, Env:\FAKE_ADO_NO_LINKS -ErrorAction SilentlyContinue }
+AfterAll { Remove-Item Env:\FAKE_ADO_LOG, Env:\FAKE_ADO_QUIET, Env:\FAKE_ADO_NO_LINKS, Env:\FAKE_ADO_FAIL, Env:\FAKE_HOOK_FAIL -ErrorAction SilentlyContinue }
 
 Describe 'poll-and-evaluate.ps1 with rootWorkItemIds' {
     BeforeEach { Remove-Item Env:\FAKE_ADO_QUIET, Env:\FAKE_ADO_NO_LINKS -ErrorAction SilentlyContinue }
@@ -176,5 +193,112 @@ Describe 'poll-and-evaluate.ps1 with teamsWebhookEnvVar' {
         $r.Exit | Should -Be 0
         @($r.Requests -match '^hookVars=').Count | Should -BeGreaterThan 0
         @($r.Requests -match '^hookVars=[1-9]').Count | Should -Be 0
+    }
+}
+
+Describe 'poll-and-evaluate.ps1 when ADO rejects the access' {
+    BeforeAll {
+        $script:Hook = "`$env:TEAMS_WEBHOOK_URL = 'https://hooks.invalid/global'"
+        $script:Once = '{"failures":1,"firstFailureAt":"2026-12-10T11:30:00.000Z","lastAlertAt":null}'
+        function Get-Alerts($Run) { return @($Run.Requests -match '^https://hooks\.invalid/.*Ciclos fallidos seguidos') }
+    }
+    BeforeEach {
+        Remove-Item Env:\FAKE_HOOK_FAIL -ErrorAction SilentlyContinue
+        $env:FAKE_ADO_QUIET = '1'; $env:FAKE_ADO_FAIL = '403'
+    }
+
+    It 'only counts the first failure' {
+        $r = Invoke-Poller '' -Hooks $Hook -Live
+        $r.Exit | Should -Not -Be 0
+        $r.Out | Should -Match 'Ciclo abortado: 403 Forbidden'
+        @(Get-Alerts $r).Count | Should -Be 0
+        $r.Alert.failures | Should -Be 1
+        $r.Alert.firstFailureAt | Should -Be '2026-12-10T12:00:00.000Z'
+    }
+
+    It 'alerts on the second one in the channel of the project, with no URL in the card' {
+        $r = Invoke-Poller ', "teamsWebhookEnvVar": "TEAMS_WEBHOOK_URL_CONTOSO"' -Hooks ($Hook + "; `$env:TEAMS_WEBHOOK_URL_CONTOSO = 'https://hooks.invalid/contoso'") -AlertJson $Once -Live
+        $r.Exit | Should -Not -Be 0
+        $r.Out | Should -Match 'Ciclo abortado: 403 Forbidden'
+        $r.Out | Should -Not -Match 'hooks\.invalid'
+        $posts = @(Get-Alerts $r)
+        $posts.Count | Should -Be 1
+        $posts[0] | Should -Match '^https://hooks\.invalid/contoso '
+        $body = $posts[0].Substring($posts[0].IndexOf(' '))
+        $body | Should -Match 'HTTP 403 \(VS403463\)'
+        $body | Should -Match '2026-12-10 11:30 UTC'
+        $body | Should -Match ([regex]::Escape($env:COMPUTERNAME))
+        $body | Should -Not -Match 'dev\.azure\.com|hooks\.invalid'
+        $r.Alert.lastAlertAt | Should -Be '2026-12-10T12:00:00.000Z'
+    }
+
+    It 'repeats the alert only after 24 h: last one at <Last>' -ForEach @(@{ Last = '2026-12-09T12:30:00.000Z'; Count = 0 }, @{ Last = '2026-12-09T12:00:00.000Z'; Count = 1 }) {
+        $r = Invoke-Poller '' -Hooks $Hook -AlertJson ('{"failures":9,"firstFailureAt":"2026-12-08T00:00:00.000Z","lastAlertAt":"' + $Last + '"}') -Live
+        @(Get-Alerts $r).Count | Should -Be $Count
+        $r.Alert.failures | Should -Be 10
+    }
+
+    It 'also alerts on <Name>' -ForEach @(@{ Name = 'a login page'; Fail = 'html'; Extra = '' }, @{ Name = 'a session that cannot start'; Fail = ''; Extra = '; $env:ADO_PAT = $null; $env:AZURE_DEVOPS_EXT_PAT = $null' }) {
+        $env:FAKE_ADO_FAIL = $Fail
+        $r = Invoke-Poller '' -Hooks ($Hook + $Extra) -AlertJson $Once -Live
+        $r.Exit | Should -Not -Be 0
+        $r.Out | Should -Match 'Ciclo abortado: '
+        @(Get-Alerts $r).Count | Should -Be 1
+    }
+
+    It 'does not treat a missing ADO_ORG as an access failure' {
+        $env:FAKE_ADO_FAIL = ''
+        $r = Invoke-Poller '' -Hooks ($Hook + '; $env:ADO_ORG = $null') -AlertJson $Once -Live
+        $r.Exit | Should -Not -Be 0
+        $r.Out | Should -Match 'Ciclo abortado: ADO_ORG'
+        $r.Requests.Count | Should -Be 0
+        $r.Alert.failures | Should -Be 1
+    }
+
+    It 'neither counts nor clears on <Name>' -ForEach @(
+        @{ Name = 'a network error'; Fail = 'dns'; More = @(); Ok = $false }
+        @{ Name = 'a failed -WorkItemId run'; Fail = '403'; More = @('-WorkItemId', '1100'); Ok = $false }
+        @{ Name = 'a successful -WorkItemId run'; Fail = ''; More = @('-WorkItemId', '1100'); Ok = $true }
+    ) {
+        $env:FAKE_ADO_FAIL = $Fail
+        $r = Invoke-Poller '' $More -Hooks $Hook -AlertJson $Once -Live
+        ($r.Exit -eq 0) | Should -Be $Ok
+        @(Get-Alerts $r).Count | Should -Be 0
+        $r.Alert.failures | Should -Be 1
+    }
+
+    It 'does not clear when another cycle holds the lock' {
+        $lock = '{"pid":' + $PID + ',"startedAt":"' + [datetime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ') + '"}'
+        $r = Invoke-Poller '' -Hooks $Hook -AlertJson $Once -LockJson $lock -Live
+        $r.Exit | Should -Be 0
+        $r.Out | Should -Match 'skipped=locked'
+        $r.Alert.failures | Should -Be 1
+    }
+
+    It 'clears the count after a cycle that read ADO' {
+        $env:FAKE_ADO_FAIL = ''
+        $r = Invoke-Poller '' -Hooks $Hook -AlertJson $Once -Live
+        $r.Exit | Should -Be 0
+        $r.Alert | Should -BeNullOrEmpty
+    }
+
+    It 'still reports the original error when the alert cannot be posted, and retries it later' {
+        $env:FAKE_HOOK_FAIL = '1'
+        $r = Invoke-Poller '' -Hooks $Hook -AlertJson $Once -Live
+        $r.Exit | Should -Not -Be 0
+        $r.Out | Should -Match 'Ciclo abortado: 403 Forbidden'
+        $r.Out | Should -Match 'Aviso de acceso a ADO no enviado'
+        $r.Out | Should -Not -Match 'hooks\.invalid'
+        $r.Alert.failures | Should -Be 2
+        $r.Alert.lastAlertAt | Should -BeNullOrEmpty
+    }
+
+    It 'in a dry run writes the card and posts nothing' {
+        $r = Invoke-Poller '' -Hooks $Hook -AlertJson $Once
+        $r.Exit | Should -Not -Be 0
+        @($r.Requests -match '^https://hooks').Count | Should -Be 0
+        $cards = @(Get-ChildItem (Join-Path $r.Root 'st\dry-run-cards') -Filter '*.json')
+        $cards.Count | Should -Be 1
+        [System.IO.File]::ReadAllText($cards[0].FullName) | Should -Match 'Ciclos fallidos seguidos: 2'
     }
 }

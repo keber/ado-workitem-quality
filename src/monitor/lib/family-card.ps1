@@ -4,6 +4,7 @@
   Dot-source this file. Exported functions:
     New-FamilyCard   builds the Teams message (Adaptive Card 1.4) from an Invoke-FamilyReview result
     New-BudgetCard   builds the notice that the monthly budget of a project was reached
+    New-AccessAlertCard  builds the alert that ADO rejects the access of the monitor
     Send-FamilyCard  posts a card (UTF-8 bytes) or, with -DryRunDir, writes the JSON and posts nothing
 
   Windows PowerShell 5.1, StrictMode Latest compatible. Pure ASCII on purpose: Spanish text is
@@ -124,6 +125,51 @@ function New-FamilyCard {
     }
 }
 
+function New-NoticeCard {
+    # Warning card of the monitor itself (no family): a title and the given body blocks.
+    param([Parameter(Mandatory)][string]$Title, [Parameter(Mandatory)][hashtable[]]$Blocks)
+    return @{
+        type        = 'message'
+        attachments = @(
+            @{
+                contentType = 'application/vnd.microsoft.card.adaptive'
+                content     = @{
+                    '$schema' = 'http://adaptivecards.io/schemas/adaptive-card.json'
+                    type      = 'AdaptiveCard'
+                    version   = '1.4'
+                    body      = @(@{ type = 'TextBlock'; text = $Title; weight = 'Bolder'; size = 'Medium'; color = 'Warning'; wrap = $true }) + $Blocks
+                }
+            }
+        )
+    }
+}
+
+function New-AccessAlertCard {
+    param(
+        [Parameter(Mandatory)][string]$ProjectName,
+        [Parameter(Mandatory)][string]$Machine,
+        [Parameter(Mandatory)][string]$Org,
+        [Parameter(Mandatory)][datetime]$Since,
+        [Parameter(Mandatory)][int]$Failures,
+        [Parameter(Mandatory)][string]$Reason
+    )
+    $lines = @(
+        "Equipo: $Machine",
+        "Desde: $($Since.ToUniversalTime().ToString('yyyy-MM-dd HH:mm', [System.Globalization.CultureInfo]::InvariantCulture)) UTC",
+        "Ciclos fallidos seguidos: $Failures",
+        "Motivo: $Reason"
+    )
+    $what = ConvertFrom-CardText 'Es posible que la sesi\u00f3n haya vencido o que el acceso haya sido rechazado. En ese equipo, con el usuario que ejecuta el monitor, abra PowerShell en la carpeta del repositorio e inicie sesi\u00f3n con este comando:'
+    $command = ". ./src/lib/ado-powershell/scripts/ado-base.ps1; Get-AdoGcmToken -Org '$Org' -AllowInteractive -TimeoutSec 300 | Out-Null"
+    $then = ConvertFrom-CardText 'Si el monitor usa un PAT, renueve ADO_PAT en config.ps1. No se pierde ning\u00fan cambio: el monitor se reanuda solo en el siguiente ciclo con acceso.'
+    return New-NoticeCard -Title "Monitor sin acceso a Azure DevOps: $ProjectName" -Blocks @(
+        @{ type = 'TextBlock'; text = ($lines -join "`n`n"); wrap = $true },
+        @{ type = 'TextBlock'; text = $what; wrap = $true },
+        @{ type = 'TextBlock'; text = $command; fontType = 'Monospace'; wrap = $true },
+        @{ type = 'TextBlock'; text = $then; wrap = $true }
+    )
+}
+
 function New-BudgetCard {
     param(
         [Parameter(Mandatory)][string]$ProjectName,
@@ -139,24 +185,10 @@ function New-BudgetCard {
         "Familias en espera: $Waiting"
     )
     $resume = ConvertFrom-CardText 'Las revisiones se reanudan el pr\u00f3ximo mes o al aumentar monthlyBudgetUsd en el config.json del proyecto. Las familias en espera no se pierden.'
-    return @{
-        type        = 'message'
-        attachments = @(
-            @{
-                contentType = 'application/vnd.microsoft.card.adaptive'
-                content     = @{
-                    '$schema' = 'http://adaptivecards.io/schemas/adaptive-card.json'
-                    type      = 'AdaptiveCard'
-                    version   = '1.4'
-                    body      = @(
-                        @{ type = 'TextBlock'; text = "Presupuesto mensual alcanzado: $ProjectName"; weight = 'Bolder'; size = 'Medium'; color = 'Warning'; wrap = $true },
-                        @{ type = 'TextBlock'; text = ($lines -join "`n`n"); wrap = $true },
-                        @{ type = 'TextBlock'; text = $resume; wrap = $true }
-                    )
-                }
-            }
-        )
-    }
+    return New-NoticeCard -Title "Presupuesto mensual alcanzado: $ProjectName" -Blocks @(
+        @{ type = 'TextBlock'; text = ($lines -join "`n`n"); wrap = $true },
+        @{ type = 'TextBlock'; text = $resume; wrap = $true }
+    )
 }
 
 function Get-FamilyCardId {
