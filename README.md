@@ -11,9 +11,12 @@ Orchestrator instructions for Claude Code: [CLAUDE.md](CLAUDE.md).
 
 ## Status
 
-The family review pipeline is complete. Nothing is automated yet: reviews are requested by hand
-in a Claude Code session, and nothing is delivered to ADO, Teams or email. The poller in
-`src/monitor/` is a legacy-derived prototype (see the roadmap).
+Version 1 is complete. A family review can be requested by hand in a Claude Code session, or run on
+its own: the monitor in `src/monitor/` watches one or more ADO projects from Scheduled Tasks,
+reviews each family whose content changed and posts one Teams card per family. Proposals stay on
+the local machine as drafts for QA approval; nothing is written to ADO and no email is sent.
+Read "Monitor (v1)" and "Known limitations (v1)" in [docs/context.md](docs/context.md) before
+running it: every review costs money and the headless run is not sandboxed.
 
 ## Layout
 

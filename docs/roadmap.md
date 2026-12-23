@@ -21,6 +21,11 @@ triggered by the monitor).
 
 ## Version 1
 
+**Status: complete (2026-12-23), tagged `v1`.** Every "done when" below was met in live operation.
+Step 6 needed one general change first: the ADO organization and project moved into
+`projects/<name>/config.json`, so further projects need configuration only. One addition outside
+the list was accepted by the owner: families already closed in ADO are not reviewed.
+
 ### 1. Detection by change, grouped by family
 
 - Query `[System.AreaPath] UNDER '<area>'` instead of `=`.
@@ -95,6 +100,8 @@ v1 is tagged.
 - QA approval flow: approval state per proposal, corrections logged for rubric tuning.
 - Deliver approved proposals to work item creators (e-mail or chat).
 - Teams alert when ADO answers 401/403 (a monitor once failed silently that way for days).
+- Limit a monitored project to one Epic, for products that share an ADO project and area.
+- Spending limit per project, with a notice when it is reached.
 - Monitor triggers the Feature-level check.
 - Pipeline quality: proposer self-check for pending scope (rule 9), cross-reference gate coverage
   of references without an item ID, exit code 2 for wrong parameter names in

@@ -402,6 +402,19 @@ the roadmap under "After v1". Each entry says what the QA approver checks by han
    (`cardError`) in the state file and logged in the cycle log.
    Check by hand: read every failure card and rerun that family by hand if its review is needed;
    after a Teams outage, look for `cardError` in `state/<name>/monitor-state.json`.
+8. **The monitor stops silently when the sign-in expires.** It reads ADO with the Entra ID session
+   kept by Git Credential Manager. When that session needs an interactive sign-in, the task cannot
+   show it, falls back to the PAT, and a conditional access policy may reject the PAT (403,
+   `VS403463`). Every cycle then aborts and nobody is notified. No change is lost: the first cycle
+   after signing in resumes from the last cursor.
+   Check by hand: if no card arrives for a day or two, look for `Ciclo abortado` in
+   `state/<name>/logs/cycle-<date>.log`, then sign in to Azure DevOps again through Git Credential
+   Manager.
+9. **No spending limit.** Each full family review costs several US dollars and nothing caps the
+   total: `maxFamiliesPerCycle` only spreads the reviews over time, and a family edited several
+   times is reviewed several times.
+   Check by hand: before adding a project, count the families that changed in the last 30 days
+   with a dry run; afterwards, add up `total_cost_usd` in the `family-*.log` files.
 
 ## Reference case
 
