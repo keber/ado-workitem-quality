@@ -1,4 +1,6 @@
 {
+  "adoOrg": "contoso",
+  "adoProject": "contoso-platform",
   "areaPath": "contoso-platform\\Team A",
   "workItemTypes": ["User Story", "Task"],
   "initialLookbackDays": 7,

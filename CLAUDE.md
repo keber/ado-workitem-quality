@@ -155,7 +155,9 @@ enie are required in Spanish content.
 
 - Windows PowerShell 5.1 only (no `pwsh`). Invoke scripts as
   `powershell -NoProfile -ExecutionPolicy Bypass -File <absolute path>`.
-- **Single invocation rule**: `config.ps1`, `src/lib/ado-powershell/load.ps1` and the ADO calls
+- **Single invocation rule**: `config.ps1`, `src/lib/project-scope.ps1` (call
+  `Set-AdoProjectScope -ConfigPath projects/<name>/config.json`: ADO organization and project of
+  that project), `src/lib/ado-powershell/load.ps1` and the ADO calls, in that order,
   must run in the SAME script. Pass `-Org/-Project/-ApiV/-Headers` from `$AdoSession`
   explicitly to every library call.
 - Scratch scripts: pure ASCII `.ps1` in `reviews/<project>/<us>/cache/` (or the session
@@ -180,6 +182,7 @@ projects/example/      public template: config.json, local.example.json. Real in
                        local.json, path to the project's context manifest)
 rubric/rubric.md       semantic rubric (Spanish, QA-editable)
 src/lib/ado-powershell vendored ADO REST library (PowerShell)
+src/lib/project-scope.ps1  applies adoOrg/adoProject of projects/<name>/config.json
 src/monitor/           poller, setup, scheduled task, webhook test
 config.example.ps1     template for the gitignored config.ps1
 ```

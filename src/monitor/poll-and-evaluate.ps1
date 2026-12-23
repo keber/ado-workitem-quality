@@ -140,7 +140,14 @@ try {
     if (-not (Test-Path $ConfigPsPath)) {
         throw "config.ps1 not found in '$CfgRoot'. Copy config.example.ps1 to config.ps1 and fill it in (never commit it)."
     }
+    $ConfigPath = Join-Path $CfgRoot "projects/$ProjectName/config.json"
+    if (-not (Test-Path $ConfigPath)) {
+        throw "No se encontro projects/$ProjectName/config.json en '$CfgRoot'. Corre src/monitor/setup.ps1 -Project $ProjectName primero."
+    }
     . $ConfigPsPath
+    # Optional adoOrg/adoProject of config.json win over config.ps1; load.ps1 opens the session.
+    . (Join-Path $RepoRoot 'src/lib/project-scope.ps1')
+    Set-AdoProjectScope -ConfigPath $ConfigPath
     . (Join-Path $RepoRoot 'src/lib/ado-powershell/load.ps1')
     . (Join-Path $PSScriptRoot 'lib/detection.ps1')
     . (Join-Path $PSScriptRoot 'lib/monitor-cycle.ps1')
@@ -167,10 +174,6 @@ try {
         $WebhookUrl = $env:TEAMS_WEBHOOK_URL
     }
 
-    $ConfigPath = Join-Path $CfgRoot "projects/$ProjectName/config.json"
-    if (-not (Test-Path $ConfigPath)) {
-        throw "No se encontro projects/$ProjectName/config.json en '$CfgRoot'. Corre src/monitor/setup.ps1 -Project $ProjectName primero."
-    }
     # -Encoding UTF8: PS 5.1 reads BOM-less files as Windows-1252 (gotcha 8).
     $Config = Get-Content -Raw -Encoding UTF8 $ConfigPath | ConvertFrom-Json
 

@@ -108,6 +108,9 @@ that cost classes are provisional.
 A new project needs no change to the tool's agents or code:
 
 1. Create `<project repo>/.ado-quality/context.json` with its own layers and sources.
-2. Create `projects/<name>/config.json` (ADO scope) and `projects/<name>/local.json` (path to the
+2. Create `projects/<name>/config.json` from `projects/example/config.json` (ADO scope: `adoProject`,
+   and `adoOrg` if it is another organization; without them the project of `config.ps1` is used;
+   `areaPath` must belong to that project; do not run `setup.ps1` on it later, it rewrites the file
+   without `adoOrg`/`adoProject`) and `projects/<name>/local.json` (path to the
    manifest) in the tool.
 3. Run a family review.

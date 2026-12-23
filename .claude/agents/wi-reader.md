@@ -43,9 +43,12 @@ You make no judgment: no "vague", "missing", "should", no severities, no recomme
 
 ## PowerShell rules (Windows PowerShell 5.1, mandatory)
 
-1. Single invocation: every script dot-sources `config.ps1`, then `src/lib/ado-powershell/load.ps1`,
-   then performs the queries, all in the SAME script, run as
-   `powershell -NoProfile -ExecutionPolicy Bypass -File <absolute path to script>`.
+1. Single invocation: every script dot-sources `config.ps1`, then `src/lib/project-scope.ps1` and
+   calls `Set-AdoProjectScope -ConfigPath <repo root>\projects\<project>\config.json` (the ADO
+   organization and project of this review; without it the session opens on the default project),
+   then dot-sources `src/lib/ado-powershell/load.ps1`, then performs the queries, all in the SAME
+   script, run as `powershell -NoProfile -ExecutionPolicy Bypass -File <absolute path to script>`.
+   If `Set-AdoProjectScope` throws, it is a blocking error: stop and report it.
    Pass `-Org $AdoSession.Org -Project $AdoSession.Project -ApiV $AdoSession.ApiV -Headers $AdoSession.Headers`
    explicitly to every library call.
 2. Scratch scripts are pure ASCII (PS 5.1 parses BOM-less scripts as Windows-1252). Put them in

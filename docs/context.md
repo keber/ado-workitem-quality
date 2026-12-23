@@ -80,6 +80,10 @@ Entry point `src/monitor/poll-and-evaluate.ps1 -Project <name>` (Scheduled Task
 `ADO-Quality-<name>`); logic in `src/monitor/lib/` (`detection.ps1`, `monitor-cycle.ps1`,
 `family-review.ps1`, `family-card.ps1`); tests in `tests/monitor/`.
 
+- **Scope.** `projects/<name>/config.json` may set `adoProject` (and `adoOrg`, only together with
+  it); they win over `config.ps1` for the poller and for `wi-reader`. An `areaPath` outside that
+  project aborts the cycle: the query would return nothing without any error. All projects share the
+  credentials and the Teams webhook of `config.ps1`.
 - **Detection.** WIQL `[System.AreaPath] UNDER '<area>'` on `System.ChangedDate` (day literal one
   day wider than the cursor, exact cut in .NET with a 10-minute overlap). An item counts as
   changed only when the SHA-256 of its normalized title + description + acceptance criteria
