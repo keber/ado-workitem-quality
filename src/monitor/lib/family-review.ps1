@@ -11,6 +11,8 @@
   Teams or writes to ADO.
 #>
 
+. (Join-Path $PSScriptRoot 'po-questions.ps1')
+
 # Tools the headless orchestrator may use without prompting. With --permission-mode dontAsk every
 # tool call that does not match this list is denied (never prompted). Paths in Write/Edit rules
 # are relative to the working directory (the repo root).
@@ -123,8 +125,9 @@ function Get-FamilyReviewSummary {
       Verdict: first "Veredicto: APPROVED|REJECTED" in validation.md (bold markers tolerated),
       $null when the file is missing or has no parsable verdict.
       OpenQuestions: one entry per proposal-WI-<id>.md directly in FolderPath (cache/ and
-      _archive/ are never read), counting numbered items of the "## Preguntas abiertas" section.
-      Wrapped lines and indented sub-items do not count as questions.
+      _archive/ are never read): ItemId, Type and Title (first heading), Url (ADO link of the
+      "Work item" row), and Count and Questions ({Number, Text}) with the numbered items of the
+      "## Preguntas abiertas" section. Wrapped lines and indented sub-items belong to their question.
     #>
     param([Parameter(Mandatory)][string]$FolderPath)
 
@@ -144,19 +147,39 @@ function Get-FamilyReviewSummary {
             [void]($f.Name -match '^proposal-WI-(\d+)\.md$')
             $itemId = [int]$Matches[1]
             $lines = [System.IO.File]::ReadAllLines($f.FullName, [System.Text.Encoding]::UTF8)
+            $type = ''; $title = ''; $url = ''
+            $items = New-Object System.Collections.Generic.List[object]
+            $current = $null
+            $afterBlank = $false
             $inSection = $false
-            $count = 0
             $inFence = $false
             foreach ($line in $lines) {
                 if ($line -match '^\s*```') { $inFence = -not $inFence; continue }
                 if ($inFence) { continue }
                 if ($line -match '^#{1,2}\s') {
+                    if (-not $type -and $line -match "^#\s.*?\s-\s+([^#]+?)\s+#$itemId\s+`"(.+)`"\s*$") { $type = $Matches[1]; $title = $Matches[2] }
                     $inSection = ($line -match '^##\s+Preguntas abiertas')
+                    $current = $null
                     continue
                 }
-                if ($inSection -and $line -match '^\d+[\.\)]\s+\S') { $count++ }
+                if (-not $url -and $line -match '^\|\s*Work item\s*\|.*\]\((https://dev\.azure\.com/[^\s)|]+)\)') { $url = $Matches[1] }
+                if (-not $inSection) { continue }
+                # Up to 4 digits: a longer number is wrapped text (a document number), not a question.
+                if ($line -match '^(\d{1,4})[\.\)]\s+(\S.*)$') {
+                    $current = [pscustomobject]@{ Number = [int]$Matches[1]; Text = $Matches[2].TrimEnd() }
+                    $items.Add($current)
+                } elseif ($line -match '^\s*$') {
+                    $afterBlank = $true
+                    continue
+                } elseif ($line -match '^#{1,6}\s' -or ($afterBlank -and $line -notmatch '^\s')) {
+                    # A subheading or a new unindented paragraph is not part of the question.
+                    $current = $null
+                } elseif ($current) {
+                    $current.Text += ' ' + $line.Trim()
+                }
+                $afterBlank = $false
             }
-            $questions += [pscustomobject]@{ ItemId = $itemId; Count = $count }
+            $questions += [pscustomobject]@{ ItemId = $itemId; Count = $items.Count; Type = $type; Title = $title; Url = $url; Questions = $items.ToArray() }
         }
     }
     $sorted = @($questions | Sort-Object ItemId)
@@ -498,6 +521,15 @@ function Invoke-FamilyReview {
     }
     if ($result.Status -ne 'ok') { $result.Verdict = $null }
 
+    if ($result.Status -eq 'ok') {
+        # A convenience copy: a failure here never changes the review result.
+        try {
+            Save-PoQuestionsDocument -FamilyId $FamilyId -OpenQuestions $result.OpenQuestions -Path (Join-Path $folder (Get-PoQuestionsFileName)) | Out-Null
+        } catch {
+            Add-Log "poQuestionsFailed=$($_.Exception.Message)"
+            Write-Warning "No se pudo escribir $(Get-PoQuestionsFileName) de la familia ${FamilyId}: $($_.Exception.Message)" -WarningAction Continue
+        }
+    }
     Add-Log "status=$($result.Status) verdict=$($result.Verdict) error=$($result.Error)"
     & $writeLog
     return $result

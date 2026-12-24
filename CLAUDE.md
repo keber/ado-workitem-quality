@@ -71,7 +71,10 @@ time in "mechanical fix" mode, passing only `xref-report.md`: fix exactly the li
 change nothing else. Rerun the gate and continue to the validator whatever the result (the
 validator judges what remains). The mechanical fix pass is part of the proposer stage; it is not
 the correction round and does not reset any count.
-7. Report to the user: verdict, file paths, number of open questions per item, and anything
+7. Optional, manual runs only (the monitor does it by itself after a headless run): write the
+   product owner questions of the family, without source tags or finding IDs, with
+   `src/review/write-po-questions.ps1 -Folder <family folder>` (`po-questions.md`; exit 0, 2 usage).
+8. Report to the user: verdict, file paths, number of open questions per item, and anything
    deferred. Do not deliver anything anywhere.
 
 Run the stages sequentially (each consumes the previous output). Do not let one subagent do
@@ -101,6 +104,7 @@ reviews/<project>/<family-us-id>/
   evaluation.md           # wi-evaluator: findings EV-<wi>-NN / EV-FAM-NN
   proposal-WI-<id>.md     # wi-proposer: one per family item (US and each Task)
   validation.md           # wi-validator: APPROVED / REJECTED + VAL-NN findings
+  po-questions.md         # script, not an agent: open questions for the product owner
   cache/                  # gitignored: raw JSON, attachments, images, scratch .ps1
 reviews/<project>/_archive/<family-us-id>/run-<n>/
   (previous runs of a family, moved here BEFORE starting a new run)
@@ -173,7 +177,8 @@ enie are required in Spanish content.
 
 ```
 .claude/agents/        wi-reader, wi-evaluator, wi-proposer, wi-validator, wi-feature-analyst
-src/review/            deterministic gates: check-xrefs, cluster-feature, check-feature-analysis
+src/review/            deterministic gates: check-xrefs, cluster-feature, check-feature-analysis;
+                       write-po-questions (product owner document)
 tests/                 Pester 5 tests (tests/review) and synthetic fixtures (tests/fixtures)
 docs/                  context.md (project memory), context-manifest.md (context port contract),
                        roadmap.md, examples/ (fixture)

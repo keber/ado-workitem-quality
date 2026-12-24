@@ -113,7 +113,7 @@ function Send-MonitorFamilyCard {
     try {
         $c = New-FamilyCard -Result $Result -FamilyTitle $FamilyTitle -Org $Card.Org -AdoProject $Card.AdoProject
         # Kept so an undelivered card can be resent as is by the next cycles.
-        $cardJson = $c | ConvertTo-Json -Depth 20
+        $cardJson = $c | ConvertTo-Json -Depth 20 -Compress
         $sp = @{ Card = $c; WebhookUrl = $Card.WebhookUrl }
         if ($Card.ContainsKey('DryRunDir') -and $Card.DryRunDir) { $sp.DryRunDir = $Card.DryRunDir }
         $cardPath = Send-FamilyCard @sp

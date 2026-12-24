@@ -14,7 +14,7 @@ BeforeAll {
     function Get-CardJson($Card) { return ($Card | ConvertTo-Json -Depth 20) }
 
     function Get-BodyText($Card) {
-        return (@($Card.attachments[0].content.body | ForEach-Object { $_.text }) -join "`n")
+        return (@($Card.attachments[0].content.body | ForEach-Object { $_['text'] }) -join "`n")
     }
 
     $script:OkResult = [pscustomobject]@{
@@ -84,6 +84,70 @@ Describe 'New-FamilyCard' {
         $text | Should -Match ([regex]::Escape((U '[SIMULACI\u00d3N]')))
         $text | Should -Match 'dry-run'
         $text | Should -Match ([regex]::Escape((U '(sin t\u00edtulo)')))
+    }
+}
+
+Describe 'New-FamilyCard with product owner questions' {
+    BeforeAll {
+        function New-Entry([int]$Id, [string]$Type, [string[]]$Texts) {
+            $n = 0
+            $q = @(foreach ($t in $Texts) { $n++; [pscustomobject]@{ Number = $n; Text = $t } })
+            return [pscustomobject]@{ ItemId = $Id; Count = $q.Count; Type = $Type; Title = "Titulo $Id"; Url = ''; Questions = $q }
+        }
+        function New-QCard([object[]]$Entries, [string]$Verdict = 'APPROVED', [string]$Status = 'ok') {
+            $r = [pscustomobject]@{ FamilyId = 9001; Status = $Status; Verdict = $Verdict; FolderPath = 'C:\repo\reviews\demo\9001'; OpenQuestions = $Entries; Error = $null; LogPath = $null }
+            return New-FamilyCard -Result $r -FamilyTitle 'T' -Org 'o' -AdoProject 'p'
+        }
+        function Get-Panel($Card) { return @($Card.attachments[0].content.body | Where-Object { $_['id'] -eq 'po-questions' }) }
+        function Get-PayloadBytes($Card) { return [System.Text.Encoding]::UTF8.GetByteCount(($Card | ConvertTo-Json -Depth 20 -Compress)) }
+    }
+
+    It 'adds a hidden panel with a button for a <_> verdict' -ForEach 'APPROVED', 'REJECTED' {
+        $card = New-QCard @((New-Entry 9000 'Task' @('Tres?')), (New-Entry 9001 'User Story' @('Uno [fuente: x a.md:1]?', 'Dos?'))) $_
+        $body = $card.attachments[0].content.body
+        $toggle = @($body | Where-Object { $_['type'] -eq 'ActionSet' })[0].actions[0]
+        $toggle.type | Should -Be 'Action.ToggleVisibility'
+        $toggle.title | Should -Be 'Ver preguntas para el PO (3)'
+        @($toggle.targetElements) | Should -Be @('po-questions')
+        $panel = @(Get-Panel $card)[0]
+        $panel.isVisible | Should -BeFalse
+        @($panel.items | ForEach-Object { $_.text }) | Should -Be @('User Story #9001: Titulo 9001', '**1.** Uno?', '**2.** Dos?', 'Task #9000: Titulo 9000', '**1.** Tres?')
+        Get-BodyText $card | Should -Match '#9001: 2 preguntas abiertas'
+        $card.attachments[0].content.actions[0].type | Should -Be 'Action.OpenUrl'
+    }
+
+    It 'still builds the card, without the panel, when the panel cannot be built' {
+        Mock New-PoQuestionsPanel { throw 'boom' }
+        $card = New-QCard @((New-Entry 9001 'User Story' @('Uno?'))) 3>$null
+        Get-BodyText $card | Should -Match '#9001: 1 pregunta abierta'
+        @(Get-Panel $card).Count | Should -Be 0
+        @($card.attachments[0].content.body | Where-Object { $_['type'] -eq 'ActionSet' }).Count | Should -Be 0
+    }
+
+    It 'has no panel without questions or for a failed run' {
+        @(Get-Panel (New-QCard @((New-Entry 9001 'User Story' @())))).Count | Should -Be 0
+        @(Get-Panel (New-QCard @((New-Entry 9001 'User Story' @('Uno?'))) '' 'failed')).Count | Should -Be 0
+    }
+
+    It 'stays within 24 KB with whole questions in order and says how many are missing' {
+        # Characters that PS 5.1 serializes as six-byte escapes, and two-byte accents.
+        $texts = @(1..60 | ForEach-Object { "P$_ " + (U ("<b>'x'</b> & \u00f1 " * 25)) + "fin$_" })
+        $card = New-QCard @((New-Entry 9001 'User Story' $texts[0..29]), (New-Entry 9002 'Task' $texts[30..59]))
+        $bytes = Get-PayloadBytes $card
+        $bytes | Should -BeLessOrEqual 24576
+        $bytes | Should -BeGreaterThan 22000
+        $items = @(@(Get-Panel $card)[0].items | ForEach-Object { $_.text })
+        $shown = @($items | Where-Object { $_ -match '^\*\*\d+\.' })
+        for ($i = 0; $i -lt $shown.Count; $i++) { $shown[$i] | Should -Match "P$($i + 1) .*fin$($i + 1)$" }
+        $items[-1] | Should -Match "Faltan $(60 - $shown.Count) preguntas"
+        $items[-1] | Should -Match 'po-questions\.md'
+    }
+
+    It 'never leaves a heading without questions' {
+        $card = New-QCard @((New-Entry 9001 'User Story' @('Uno?')), (New-Entry 9002 'Task' @('x' * 30000)))
+        $items = @(@(Get-Panel $card)[0].items | ForEach-Object { $_.text })
+        $items.Count | Should -Be 3
+        $items[-1] | Should -Match 'Falta 1 pregunta '
     }
 }
 
@@ -163,6 +227,11 @@ Describe 'Send-FamilyCard' {
         }
     }
 
+    It 'posts compressed JSON' {
+        Send-FamilyCard -Card (New-FamilyCard -Result $script:OkResult -FamilyTitle 'T' -Org 'o' -AdoProject 'p') -WebhookUrl 'https://example.invalid/hook'
+        Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter { [System.Text.Encoding]::UTF8.GetString($Body) -notmatch "`n" }
+    }
+
     It 'throws on POST failure without echoing the webhook URL' {
         Mock Invoke-RestMethod { throw 'boom' }
         $card = New-FamilyCard -Result $script:OkResult -FamilyTitle 'T' -Org 'o' -AdoProject 'p'
@@ -182,7 +251,7 @@ Describe 'Send-FamilyCard' {
 
     It 'resends an already serialized card with -CardJson unchanged (retry path)' {
         $card = New-FamilyCard -Result $script:OkResult -FamilyTitle (U 'Revisi\u00f3n') -Org 'o' -AdoProject 'p'
-        $json = $card | ConvertTo-Json -Depth 20
+        $json = $card | ConvertTo-Json -Depth 20 -Compress
         Send-FamilyCard -CardJson $json -WebhookUrl 'https://example.invalid/hook' | Should -BeNullOrEmpty
         Should -Invoke Invoke-RestMethod -Times 1 -Exactly -ParameterFilter { [System.Text.Encoding]::UTF8.GetString($Body) -eq $json }
         $path = Send-FamilyCard -CardJson $json -DryRunDir (Join-Path $TestDrive 'dry-json')

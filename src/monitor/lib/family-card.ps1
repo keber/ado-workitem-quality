@@ -11,6 +11,8 @@
   written with \uXXXX escapes and decoded by ConvertFrom-CardText.
 #>
 
+. (Join-Path $PSScriptRoot 'po-questions.ps1')
+
 function ConvertFrom-CardText {
     # Decodes \uXXXX escapes so the .ps1 stays ASCII ('revisi\u00f3n' -> revision with accent).
     param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
@@ -35,6 +37,49 @@ function Limit-CardText {
     $t = ($Text -replace '\s+', ' ').Trim()
     if ($t.Length -le $Max) { return $t }
     return $t.Substring(0, $Max - 3).TrimEnd() + '...'
+}
+
+function Get-CardMaxBytes {
+    # Teams rejects messages over about 28 KB; the margin covers what the workflow adds.
+    return 24576
+}
+
+function Get-CardJsonBytes {
+    # Size as sent: PS 5.1 writes quotes, <, > and & as six-byte escapes.
+    param([Parameter(Mandatory)]$Object)
+    return [System.Text.Encoding]::UTF8.GetByteCount((ConvertTo-Json -InputObject $Object -Depth 20 -Compress))
+}
+
+function New-PoQuestionsPanel {
+    # Items of the collapsible panel: whole questions in order while they fit in MaxBytes, then a
+    # line with how many are missing.
+    param([Parameter(Mandatory)][object[]]$Items, [Parameter(Mandatory)][int]$MaxBytes)
+    $total = 0
+    foreach ($it in $Items) { $total += @($it.Questions).Count }
+    $missingLine = {
+        param([int]$N)
+        $what = if ($N -eq 1) { 'Falta 1 pregunta' } else { "Faltan $N preguntas" }
+        @{ type = 'TextBlock'; text = "$what " + (ConvertFrom-CardText 'por el l\u00edmite de tama\u00f1o de Teams. La lista completa est\u00e1 en ') + (Get-PoQuestionsFileName) + (ConvertFrom-CardText ', en la carpeta de revisi\u00f3n.'); wrap = $true; weight = 'Bolder' }
+    }
+    $left = $MaxBytes - (Get-CardJsonBytes (& $missingLine $total)) - 1
+    $out = New-Object System.Collections.Generic.List[object]
+    $shown = 0
+    :all foreach ($it in $Items) {
+        $blocks = @(@{ type = 'TextBlock'; text = "$(Get-PoItemLabel $it): $(Limit-CardText $it.Title 200)"; weight = 'Bolder'; wrap = $true; separator = $true })
+        foreach ($q in $it.Questions) {
+            # Bold number: "3. text" would be read as a Markdown list and renumbered.
+            $blocks += @{ type = 'TextBlock'; text = "**$($q.Number).** $($q.Text)"; wrap = $true; spacing = 'Small' }
+            $size = 0
+            foreach ($b in $blocks) { $size += (Get-CardJsonBytes $b) + 1 }
+            if ($size -gt $left) { break all }
+            foreach ($b in $blocks) { $out.Add($b) }
+            $left -= $size
+            $shown++
+            $blocks = @()
+        }
+    }
+    if ($shown -lt $total) { $out.Add((& $missingLine ($total - $shown))) }
+    return [pscustomobject]@{ Total = $total; Blocks = $out.ToArray() }
 }
 
 function New-FamilyCard {
@@ -98,6 +143,7 @@ function New-FamilyCard {
         [void]$body.Add(@{ type = 'TextBlock'; text = 'Preguntas abiertas: sin propuestas en la carpeta.'; wrap = $true })
     }
 
+    $panelIndex = $body.Count
     if ($folder) {
         [void]$body.Add(@{ type = 'TextBlock'; text = ConvertFrom-CardText 'Carpeta de revisi\u00f3n (local):'; weight = 'Bolder'; wrap = $true })
         [void]$body.Add(@{ type = 'TextBlock'; text = $folder; fontType = 'Monospace'; wrap = $true; spacing = 'Small' })
@@ -106,7 +152,7 @@ function New-FamilyCard {
 
     $url = 'https://dev.azure.com/{0}/{1}/_workitems/edit/{2}' -f [uri]::EscapeDataString($Org), [uri]::EscapeDataString($AdoProject), $familyId
 
-    return @{
+    $card = @{
         type        = 'message'
         attachments = @(
             @{
@@ -123,6 +169,28 @@ function New-FamilyCard {
             }
         )
     }
+
+    # Only for a finished review: a failed run may have left half-written proposals.
+    try {
+        $poItems = @(if ($status -eq 'ok') { Get-PoQuestionItems -FamilyId $familyId -OpenQuestions $oq })
+        if ($poItems.Count -gt 0) {
+            $container = @{ type = 'Container'; id = 'po-questions'; isVisible = $false; items = @() }
+            $toggle = @{ type = 'Action.ToggleVisibility'; title = 'Ver preguntas para el PO (99999)'; targetElements = @('po-questions') }
+            $actionSet = @{ type = 'ActionSet'; actions = @($toggle) }
+            # 2: the commas that join both elements to the body.
+            $room = (Get-CardMaxBytes) - (Get-CardJsonBytes $card) - (Get-CardJsonBytes $container) - (Get-CardJsonBytes $actionSet) - 2
+            $panel = New-PoQuestionsPanel -Items $poItems -MaxBytes $room
+            $toggle.title = "Ver preguntas para el PO ($($panel.Total))"
+            $container.items = $panel.Blocks
+            $body.Insert($panelIndex, $actionSet)
+            $body.Insert($panelIndex + 1, $container)
+            $card.attachments[0].content.body = @($body.ToArray())
+        }
+    } catch {
+        # The card without the panel is complete: never lose it for an extra.
+        Write-Warning "Tarjeta de la familia ${familyId} sin el panel de preguntas: $($_.Exception.Message)" -WarningAction Continue
+    }
+    return $card
 }
 
 function New-NoticeCard {
@@ -213,7 +281,7 @@ function Send-FamilyCard {
         [string]$DryRunDir
     )
     if ($Card) {
-        $json = $Card | ConvertTo-Json -Depth 20
+        $json = $Card | ConvertTo-Json -Depth 20 -Compress
         $cardId = Get-FamilyCardId -Card $Card
     } elseif ($CardJson) {
         $json = $CardJson

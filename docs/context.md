@@ -78,8 +78,8 @@ the text below keeps the original diagnosis.
 
 Entry point `src/monitor/poll-and-evaluate.ps1 -Project <name>` (Scheduled Task
 `ADO-Quality-<name>`); logic in `src/monitor/lib/` (`detection.ps1`, `monitor-cycle.ps1`,
-`family-review.ps1`, `family-card.ps1`, `teams-webhook.ps1`, `access-alert.ps1`); tests in
-`tests/monitor/`.
+`family-review.ps1`, `family-card.ps1`, `po-questions.ps1`, `teams-webhook.ps1`,
+`access-alert.ps1`); tests in `tests/monitor/`.
 
 - **Scope.** `projects/<name>/config.json` may set `adoProject` (and `adoOrg`, only together with
   it); they win over `config.ps1` for the poller and for `wi-reader`. An `areaPath` outside that
@@ -133,6 +133,13 @@ Entry point `src/monitor/poll-and-evaluate.ps1 -Project <name>` (Scheduled Task
 - **Cards.** One card per reviewed family (verdict, open questions per item, local folder path)
   or one failure card. A card whose POST fails is resent by later cycles (delivery only, never
   the review), at most 3 attempts in total; then it stays flagged `cardError` in the state.
+- **Product owner questions.** After a finished review (approved or rejected) the monitor writes
+  `po-questions.md` in the family folder: the questions of every proposal grouped by item, with
+  their original numbers and without source tags, finding IDs or verdicts. No model runs. The card
+  shows the same text in a panel opened with a button. Teams rejects messages over about 28 KB, so
+  the card is limited to 24 KB: whole questions are included in order while they fit, and the card
+  says how many are missing. A write error is only a warning. The text is a draft: QA filters it
+  before forwarding it. By hand: `src/review/write-po-questions.ps1 -Folder <family folder>`.
 - **Teams channel per project.** Optional config `teamsWebhookEnvVar`: the name of the
   `config.ps1` variable with the webhook of the project (`TEAMS_WEBHOOK_URL` or
   `TEAMS_WEBHOOK_URL_<SUFFIX>`, uppercase). Without it, `TEAMS_WEBHOOK_URL`. A malformed name (never

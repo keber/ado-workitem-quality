@@ -71,6 +71,32 @@ Describe 'Get-FamilyReviewSummary' {
         ($q | Where-Object ItemId -eq 9003).Count | Should -Be 0
     }
 
+    It 'reads type, title and the questions with their wrapped lines and sub-items' {
+        $q = @((Get-FamilyReviewSummary -FolderPath $script:FamilyFixture).OpenQuestions)
+        $us = $q | Where-Object ItemId -eq 9001
+        $us.Type | Should -Be 'User Story'
+        $us.Title | Should -Be 'Registro de mantenciones de equipos'
+        $us.Url | Should -Be ''
+        @($us.Questions | ForEach-Object { $_.Number }) -join ',' | Should -Be '1,2,3'
+        $us.Questions[0].Text | Should -Match 'no lo indica y la Task #9002 asume que no\.$'
+        $us.Questions[1].Text | Should -Match 'Opciones observadas: 1\. el jefe de planta; 2\. el supervisor de turno\.$'
+        @(($q | Where-Object ItemId -eq 9003).Questions).Count | Should -Be 0
+    }
+
+    It 'takes only an Azure DevOps link, keeps quoted titles and drops text that belongs to no question' {
+        $f = Join-Path $TestDrive 'links'
+        New-Item -ItemType Directory -Path $f -Force | Out-Null
+        $tail = "`n`n## Preguntas abiertas para producto`nIntro.`n3. Uno`n   sigue`n`nNota suelta.`n5) Dos`n### Sub`ntexto`n## Fin`n1. no"
+        Set-Content -LiteralPath (Join-Path $f 'proposal-WI-7.md') -Encoding ASCII -Value ('# P - Task #7 "Ver "A" y B"' + "`n| Work item | [#7](https://dev.azure.com/contoso/p/_workitems/edit/7) |" + $tail)
+        Set-Content -LiteralPath (Join-Path $f 'proposal-WI-8.md') -Encoding ASCII -Value ("# Otro`n| Work item | [#8](https://example.invalid/8) |" + $tail)
+        $q = @((Get-FamilyReviewSummary -FolderPath $f).OpenQuestions)
+        $q[0].Title | Should -Be 'Ver "A" y B'
+        $q[0].Url | Should -Be 'https://dev.azure.com/contoso/p/_workitems/edit/7'
+        $q[0].Count | Should -Be 2
+        @($q[0].Questions | ForEach-Object { "$($_.Number)=$($_.Text)" }) -join '|' | Should -Be '3=Uno sigue|5=Dos'
+        "$($q[1].Type)$($q[1].Title)$($q[1].Url)" | Should -Be ''
+    }
+
     It 'ignores cache/ and _archive/ and accepts a bold verdict' {
         $root = New-TestRepo
         $f = Join-Path $root 'reviews\demo\77'
@@ -120,6 +146,17 @@ Describe 'Move-FamilyRunToArchive' {
 }
 
 Describe 'Invoke-FamilyReview' {
+    It 'keeps the review result when po-questions.md cannot be written' {
+        $root = New-TestRepo
+        Set-Fake 'success' $root
+        Mock Save-PoQuestionsDocument { throw 'disk full' }
+        $r = Invoke-FamilyReview -RepoRoot $root -Project 'demo' -FamilyId 9001 -ClaudeExe $script:FakePs1 -LogDir (Join-Path $root 'logs') -SettingsDir (New-SettingsDir $root) -WarningVariable w -WarningAction SilentlyContinue
+        $r.Status | Should -Be 'ok'
+        $r.Error | Should -BeNullOrEmpty
+        "$w" | Should -Match 'disk full'
+        [System.IO.File]::ReadAllText($r.LogPath) | Should -Match 'poQuestionsFailed=disk full'
+    }
+
     It 'rejects an invalid project name without running anything' {
         $root = New-TestRepo
         Set-Fake 'success' $root
@@ -150,6 +187,11 @@ Describe 'Invoke-FamilyReview' {
         # Previous run archived before the new one.
         (Get-Content -LiteralPath (Join-Path $root 'reviews\demo\_archive\9001\run-1\validation.md')) | Should -Be 'Veredicto: APPROVED'
         Test-Path (Join-Path $f 'cache') | Should -BeTrue
+
+        # Product owner questions written next to the proposals and archived by the next run.
+        [System.IO.File]::ReadAllText((Join-Path $f 'po-questions.md')) | Should -Match '## User Story #9001'
+        Move-FamilyRunToArchive -ProjectReviewsRoot (Join-Path $root 'reviews\demo') -FamilyId 9001 | Out-Null
+        Test-Path (Join-Path $root 'reviews\demo\_archive\9001\run-2\po-questions.md') | Should -BeTrue
 
         # Log written in LogDir, named with family id and UTC timestamp.
         $r.LogPath | Should -Match ([regex]::Escape($logDir) + '\\family-9001-\d{8}T\d{6}Z\.log$')

@@ -104,6 +104,8 @@ The first three are optional keys of `projects/<name>/config.json`; see "Monitor
 - `teamsWebhookEnvVar`: Teams channel per project, by the name of the variable with its webhook.
 - Access alert: Teams notice when ADO rejects the access of the monitor in two consecutive cycles (a
   monitor once failed silently that way for days). Always on, no key.
+- Product owner questions: each reviewed family gets `po-questions.md`, and its card shows the same
+  questions in a collapsible panel. Always on, no key. QA still filters and forwards them.
 
 ## After v1 (not designed, not scheduled)
 

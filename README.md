@@ -30,6 +30,7 @@ running it: every review costs money and the headless run is not sandboxed.
 | `src/lib/ado-powershell/` | Vendored ADO REST library (PowerShell) |
 | `src/monitor/` | Poller, setup, Scheduled Task registration, Teams webhook test |
 | `src/review/check-xrefs.ps1` | Deterministic cross-reference gate run after every proposer pass |
+| `src/review/write-po-questions.ps1` | Writes the open questions of a reviewed family for the product owner (the monitor does it by itself) |
 | `docs/examples/equipment-maintenance-1001/` | Fictional cycle with known defects, used as validator fixture |
 | `reviews/<project>/<us-id>/` | Review output (dossier, evaluation, proposals, validation); gitignored |
 | `config.example.ps1` | Template for the gitignored `config.ps1` |
